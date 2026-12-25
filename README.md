@@ -1,12 +1,23 @@
 # Private Clipboard
 
-A Windows 11 tray app for keeping text and image history on your PC. Written in Rust for x64 Windows.
+Keep up to 30 recent text snippets and images on your computer. Open history from the Mac menu bar or Windows tray, select an item, then paste it into your app. Each device has its own offline history.
 
-Press **Win + V** to browse your 30 most recent text and image copies. Pick a thumbnail or text entry, then use **Ctrl + V** in the destination app. The panel follows Windows light, dark, accent and contrast settings.
+| Platform | Download | Open history | Paste |
+| --- | --- | --- | --- |
+| macOS 13 or later, Apple silicon and Intel | [PrivateClipboard.dmg](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.dmg) | Option + Command + V | Command + V |
+| Windows 11 x64 | [PrivateClipboard.zip](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.zip) | Win + V | Ctrl + V |
 
-[Download for Windows x64](https://github.com/Sentinel95/PrivateClipboard/releases/latest/download/PrivateClipboard.zip) · [Release notes and checksum](https://github.com/Sentinel95/PrivateClipboard/releases/latest)
+[Release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
 
-## Get started
+## macOS
+
+Open the DMG, drag **Private Clipboard** into **Applications**, eject the disk image and launch the app. Click the menu-bar icon or press **Option + Command + V**. Type to search, then click a row or press Return. Use the three-dot menu to change the shortcut, pause capture, clear history or enable Open at Login.
+
+The Rust engine encrypts local history with a key stored in macOS Keychain. Text is visible while the panel is open. The Mac build is ad hoc signed and has no Apple notarization. macOS may block it. It was cross-compiled and has not been tested on Mac hardware.
+
+[Mac source, build instructions and privacy details](macos/README.md)
+
+## Windows 11
 
 1. Extract the ZIP to a folder you plan to keep. Launch `clipboard_tray.exe` as your normal user. The executable is unsigned. It runs without an installer or a Rust installation.
 2. Copy a line of text, then take a screenshot with **Win + Shift + S**.
@@ -15,7 +26,7 @@ Press **Win + V** to browse your 30 most recent text and image copies. Pick a th
 
 **Upgrading** — Save older items you want to keep before opening the update. The first launch trims active history to the newest 30 entries. Quit the old app from the tray and replace the executable in the same folder to keep your sign-in shortcut working.
 
-## What the app remembers
+### What the Windows app remembers
 
 - Up to 30 distinct items, including Unicode text, screenshots and images copied from browsers or editors.
 - Thumbnails with pixel dimensions. Selecting one restores the full-resolution image as PNG and Windows bitmap data.
@@ -25,7 +36,7 @@ A duplicate moves to the top of the list. Adding a 31st distinct item removes th
 
 Images are stored as 8-bit-per-channel PNGs. Animation, source metadata and editing layers are omitted. The image cache has a 256 MiB budget. Text entries are limited to 2 MiB. Images can contain up to 36 million pixels with a maximum side of 16,384 pixels. Copied local files and stored PNGs are each limited to 48 MiB.
 
-## Controls
+### Controls
 
 | Key or action | Result |
 | --- | --- |
@@ -39,7 +50,7 @@ Images are stored as 8-bit-per-channel PNGs. Animation, source metadata and edit
 | F10 or right-click the tray icon | Open settings |
 | Esc | Go back or hide the panel |
 
-## Privacy and Windows integration
+### Privacy and Windows integration
 
 The app runs offline. Anyone looking at the panel can read its text, including during screen sharing. Some apps flag sensitive copies to exclude them from automatic history. When you open the panel, current text may appear as **Now**. Choosing that row saves it as ordinary, visible text. Closing the panel without selecting it leaves it unsaved. The app cannot recover an unsaved copy after the clipboard is cleared or replaced.
 
@@ -59,7 +70,7 @@ Windows may reserve Win + V. If regular shortcut registration fails, the app use
 
 **Start at sign-in** is optional. It uses a per-user Run entry named `PrivateClipboard.Rust.Tray`. Turn that option off before moving or removing the executable.
 
-## Build and test
+### Build and test on Windows
 
 Use Rust 1.89 or newer with a Windows x64 linker and a resource compiler (Windows SDK `rc.exe` for MSVC or `windres` for MinGW). Run these commands from the repository root in a Developer PowerShell with the compiler on PATH.
 
