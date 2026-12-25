@@ -1,0 +1,17 @@
+1 VERSIONINFO
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Private Clipboard\0"
+            VALUE "ProductName", "Private Clipboard\0"
+            VALUE "OriginalFilename", "clipboard_tray.exe\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
