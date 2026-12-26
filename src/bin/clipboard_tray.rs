@@ -1,4 +1,4 @@
-// Private Clipboard 0.8 | Windows 11 x64 | Rust 2024
+// Private Clipboard 0.8.1 | Windows 11 x64 | Rust 2024
 // Drop-in source for src/bin/clipboard_tray.rs. Uses image and serde_json per the packaged Cargo.toml.
 // This program stays visible in the tray and keeps a local Windows-protected text index and local image cache.
 // Win+V uses RegisterHotKey where possible, otherwise a shortcut filter while enabled.
@@ -777,7 +777,8 @@ fn read_history(path: &Path) -> Result<LoadedHistory, String> {
             } else if path.extension().is_some_and(|v| v == "dpapi") {
                 return Err(BAD.into());
             }
-            serde_json::from_slice(&bytes.0).map_err(|_| BAD)?
+            serde_json::from_slice(bytes.0.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes.0))
+                .map_err(|_| BAD)?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LoadedHistory::default()),
         Err(e) => return Err(e.to_string()),
@@ -876,7 +877,14 @@ fn clean_cache(path: &Path, entries: &[Entry]) -> bool {
     }
     ok
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Storage {
+    Primary,
+    Recovery,
+    Memory,
+}
 struct Archive {
+    storage: Storage,
     path: PathBuf,
     items: Vec<Entry>,
     revision: u64,
@@ -900,6 +908,7 @@ impl Archive {
         }
         Ok((
             Self {
+                storage: Storage::Primary,
                 path,
                 items: loaded.items,
                 revision: 0,
@@ -909,6 +918,11 @@ impl Archive {
     }
     fn commit(&mut self, mut next: Vec<Entry>) -> ClipResult<()> {
         trim(&mut next, MAX_CACHE);
+        if self.storage == Storage::Memory {
+            self.items = next;
+            self.revision = self.revision.wrapping_add(1);
+            return Ok(());
+        }
         if store(&self.path, &next).is_err() {
             for key in next.iter().filter_map(Entry::key) {
                 if !self.items.iter().any(|e| e.key() == Some(key)) {
@@ -934,6 +948,9 @@ impl Archive {
         Ok(())
     }
     fn capture(&mut self, source: Snapshot) -> ClipResult<()> {
+        if self.storage == Storage::Memory && !matches!(&source, Snapshot::Text(_)) {
+            return Err("Storage unavailable. Text only this session.");
+        }
         let item = match source {
             Snapshot::Text(text) => {
                 if text.is_empty() {
@@ -1213,6 +1230,7 @@ impl Archive {
         }
         Ok((
             Self {
+                storage: Storage::Primary,
                 path,
                 items,
                 revision: 0,
@@ -1221,6 +1239,145 @@ impl Archive {
         ))
     }
 }
+// A failed migration must never prevent the message loop from starting.
+// Retry temporary share/DPAPI errors. Use a separate index AND picture folder
+// if they persist. Never fall back to stale legacy data after a DPAPI error.
+fn retry_open<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    mut delay: impl FnMut(u64),
+) -> Result<T, E> {
+    for ms in [80, 240, 480] {
+        if let Ok(v) = attempt() {
+            return Ok(v);
+        }
+        delay(ms);
+    }
+    attempt()
+}
+fn load_for_launch(
+    dir: &Path,
+    open_old: OpenOldFile,
+    delay: impl FnMut(u64),
+) -> (Archive, &'static str) {
+    let primary = dir.join("history.dpapi");
+    let start = || {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        Archive::upgrade(primary.clone(), open_old)
+    };
+    if let Ok(result) = retry_open(start, delay) {
+        return result;
+    }
+    let separate = dir.join("Recovery");
+    let path = separate.join("history.dpapi");
+    if fs::create_dir_all(&separate).is_ok()
+        && let Ok((mut archive, _)) = Archive::upgrade(path.clone(), open_old)
+    {
+        archive.storage = Storage::Recovery;
+        return (archive, "Recovery history · Original file left intact.");
+    }
+    (
+        Archive {
+            storage: Storage::Memory,
+            path,
+            items: Vec::new(),
+            revision: 0,
+        },
+        "Storage unavailable. Text only this session.",
+    )
+}
+fn launch_preferences(dir: &Path) -> (Preferences, bool) {
+    match Preferences::load(dir) {
+        Ok(p) => (p, true),
+        Err(_) => (
+            Preferences {
+                paused: true,
+                win_v: fs::read(dir.join("preferences.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|v| v["win_v"].as_bool())
+                    .unwrap_or(true),
+            },
+            false,
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum SignIn {
+    Off,
+    Here,
+    Elsewhere,
+    Unknown,
+}
+impl SignIn {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Here => "On",
+            Self::Elsewhere => "Fix",
+            Self::Unknown => "Check",
+        }
+    }
+    fn offer_repair(self, tray: bool) -> bool {
+        !tray && self == Self::Elsewhere
+    }
+}
+// Compare the entire command, not just the registry value's existence.
+// Recognize only this app's quoted executable plus its own --tray flag.
+fn classify_command(command: &str, exe: &str) -> SignIn {
+    let command = command.trim();
+    if command.is_empty() {
+        return SignIn::Off;
+    }
+    let Some(path) = command
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix("\" --tray"))
+    else {
+        return SignIn::Unknown;
+    };
+    if path.contains('"') || path.is_empty() {
+        return SignIn::Unknown;
+    }
+    if path.eq_ignore_ascii_case(exe) {
+        return SignIn::Here;
+    }
+    if path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case("clipboard_tray.exe"))
+    {
+        SignIn::Elsewhere
+    } else {
+        SignIn::Unknown
+    }
+}
+const WM_POWERBROADCAST: u32 = 0x218;
+const WM_WTSSESSION_CHANGE: u32 = 0x2b1;
+fn shell_resumed(msg: u32, detail: usize, taskbar: u32) -> bool {
+    matches!(
+        (msg, detail),
+        (WM_POWERBROADCAST, 6 | 7 | 18) | (WM_WTSSESSION_CHANGE, 8)
+    ) || (taskbar >= 0xc000 && msg == taskbar)
+}
+// Separate lifecycle policy from the OS handles so it can be regression-tested.
+fn renew_binding<T>(
+    slot: &mut Option<T>,
+    wanted: bool,
+    force: bool,
+    stop: impl FnOnce(T),
+    start: impl FnOnce() -> Option<T>,
+) -> bool {
+    if (force || !wanted)
+        && let Some(old) = slot.take()
+    {
+        stop(old)
+    }
+    if wanted && slot.is_none() {
+        *slot = start()
+    }
+    wanted && slot.is_none()
+}
+
 fn line_break(s: &[u16], fit: usize) -> usize {
     let end = fit.min(s.len());
     if end > 0 && (0xd800..=0xdbff).contains(&s[end - 1]) {
@@ -1537,7 +1694,7 @@ mod win {
     const BLUR: u32 = 0x8003;
     const TOGGLE: u32 = 0x8004;
     const REFRESH: u32 = 0x8005;
-    const VERSION_PROPERTY: &str = "PrivateClipboard.Compact8";
+    const VERSION_PROPERTY: &str = "PrivateClipboard.Resume9";
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
@@ -1685,18 +1842,52 @@ mod win {
             Err(format!("Startup setting failed (Windows error {res})."))
         }
     }
-    unsafe fn startup_enabled() -> bool {
-        let mut n = 0;
-        RegGetValueW(
+    unsafe fn sign_in() -> SignIn {
+        let mut raw = [0u16; 1024];
+        let mut n = std::mem::size_of_val(&raw) as u32;
+        let result = RegGetValueW(
             HKCU,
             wide(RUN_KEY).as_ptr(),
             wide(RUN_NAME).as_ptr(),
             2,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            raw.as_mut_ptr().cast(),
             &mut n,
-        ) == 0
-            && n > 2
+        );
+        if result == 2 {
+            return SignIn::Off;
+        }
+        if result != 0 || n % 2 != 0 || n as usize > std::mem::size_of_val(&raw) {
+            return SignIn::Unknown;
+        }
+        let Ok(file) = std::env::current_exe() else {
+            return SignIn::Unknown;
+        };
+        let Ok(value) = String::from_utf16(&raw[..n as usize / 2]) else {
+            return SignIn::Unknown;
+        };
+        classify_command(value.trim_end_matches('\0'), &file.to_string_lossy())
+    }
+
+    // Repair only on an explicit yes from a manual launch. No setting is
+    // enabled for users who disabled startup, and no other Run entries change.
+    unsafe fn offer_startup_repair(h: H) {
+        let Ok(file) = std::env::current_exe() else {
+            return;
+        };
+        let msg = format!(
+            "Start at sign-in points to another copy of Private Clipboard.\n\nUse this copy instead?\n{}\n\nKeep this file in its current folder after choosing Yes.",
+            file.display()
+        );
+        with_app(|a| a.modal = true);
+        let yes = MessageBoxW(h, wide(&msg).as_ptr(), wide(NAME).as_ptr(), 0x124) == 6;
+        with_app(|a| a.modal = false);
+        if yes && sign_in() == SignIn::Elsewhere {
+            if let Err(e) = set_startup(true) {
+                notice(&e)
+            }
+            with_app(|a| a.startup = sign_in());
+        }
     }
 
     // Windows.UI.ViewManagement.UISettings supplies the actual app foreground and
@@ -2232,7 +2423,10 @@ mod win {
         option: usize,
         revision: u64,
         pressed: Option<Target>,
-        startup: bool,
+        startup: SignIn,
+        settings_dir: PathBuf,
+        storage: Storage,
+        watching_sessions: bool,
         modal: bool,
         win_v_wanted: bool,
     }
@@ -2245,15 +2439,22 @@ mod win {
             let dir =
                 PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?)
                     .join("PrivateClipboard");
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let path = dir.join("history.dpapi");
-            let (archive, warning) = Archive::upgrade(path.clone(), open_data)?;
+            let (archive, warning) = load_for_launch(&dir, open_data, |ms| {
+                thread::sleep(std::time::Duration::from_millis(ms))
+            });
+            let path = archive.path.clone();
+            let storage = archive.storage;
             let items = archive.items.clone();
             let worker = Worker::start(archive, move || unsafe {
                 PostMessageW(h, WM_READY, 0, 0);
             })
             .map_err(|e| e.to_string())?;
-            let pref = Preferences::load(&dir)?;
+            let (pref, prefs_ok) = launch_preferences(&dir);
+            let warning = if prefs_ok {
+                warning
+            } else {
+                "Settings unreadable. Capture paused."
+            };
             let png = unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) };
             let mime_png = unsafe { RegisterClipboardFormatW(wide("image/png").as_ptr()) };
             if png == 0 {
@@ -2295,7 +2496,10 @@ mod win {
                 option: 0,
                 revision: 0,
                 pressed: None,
-                startup: unsafe { startup_enabled() },
+                startup: unsafe { sign_in() },
+                settings_dir: dir,
+                storage,
+                watching_sessions: false,
                 modal: false,
             })
         }
@@ -2304,7 +2508,7 @@ mod win {
                 paused: self.paused,
                 win_v: self.win_v_wanted,
             };
-            if self.path.parent().is_none_or(|dir| pref.save(dir).is_err()) {
+            if pref.save(&self.settings_dir).is_err() {
                 self.problem = "Setting changed for this session only.".into();
             }
         }
@@ -2689,7 +2893,15 @@ mod win {
                     "Windows light mode".into()
                 }
             } else {
-                let info = if a.paused { "Paused" } else { "Saved locally" };
+                let info = if a.paused {
+                    "Paused"
+                } else {
+                    match a.storage {
+                        Storage::Primary => "Saved locally",
+                        Storage::Recovery => "Recovery history",
+                        Storage::Memory => "Session text only",
+                    }
+                };
                 format!("{info}   ·   {} / {MAX_ITEMS}", a.items.len())
             };
             self.label(21, 44, 226, 26, &hint, 14, 400, p.muted);
@@ -2721,9 +2933,15 @@ mod win {
                     ),
                     (
                         "Use Win + V",
-                        if a.shortcut.is_some() { "On" } else { "Off" },
+                        if a.shortcut.is_some() {
+                            "On"
+                        } else if a.win_v_wanted {
+                            "Retry"
+                        } else {
+                            "Off"
+                        },
                     ),
-                    ("Start at sign-in", if a.startup { "On" } else { "Off" }),
+                    ("Start at sign-in", a.startup.label()),
                     ("Windows clipboard settings", "Open"),
                     ("Clear history…", ""),
                     ("Quit Private Clipboard", ""),
@@ -3080,7 +3298,7 @@ mod win {
         KillTimer(h, 6);
         let fg = GetForegroundWindow();
         with_app(|a| a.drain());
-        let startup = startup_enabled();
+        let startup = sign_in();
         if with_app(|a| {
             if a.modal {
                 return false;
@@ -3120,7 +3338,7 @@ mod win {
     }
     unsafe fn set_screen(h: H, settings: bool) {
         KillTimer(h, 6);
-        let startup = startup_enabled();
+        let startup = sign_in();
         with_app(|a| {
             a.clear_live();
             a.settings = settings;
@@ -3147,30 +3365,16 @@ mod win {
                 notify(h, 1);
             }
             1 => {
-                let old = with_app(|a| a.shortcut.take()).flatten();
-                if let Some(shortcut) = old {
-                    shortcut.stop(h);
-                    with_app(|a| {
-                        a.win_v_wanted = false;
-                        a.save_settings();
-                    });
-                } else {
-                    let shortcut = Shortcut::start(h);
-                    with_app(|a| {
-                        if shortcut.is_none() {
-                            a.problem = "Win + V unavailable. Use the tray icon.".into();
-                        } else {
-                            a.win_v_wanted = true;
-                            a.save_settings();
-                        }
-                        a.shortcut = shortcut;
-                    });
-                }
+                with_app(|a| {
+                    a.win_v_wanted = !a.win_v_wanted;
+                    a.save_settings();
+                });
+                restore_bindings(h, false);
                 notify(h, 1);
             }
             2 => {
-                let result = set_startup(!startup_enabled());
-                let on = startup_enabled();
+                let result = set_startup(sign_in() != SignIn::Here);
+                let on = sign_in();
                 with_app(|a| {
                     a.startup = on;
                     if let Err(msg) = result {
@@ -3432,10 +3636,49 @@ mod win {
         assert_ne!(demo, saved.0);
         assert_eq!(demo, open_data(&mut saved.0).unwrap().0);
     }
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSRegisterSessionNotification(h: H, flags: u32) -> i32;
+        fn WTSUnRegisterSessionNotification(h: H) -> i32;
+    }
+    const RETRY_KEYS: usize = 7;
+    const REBIND: usize = 8;
+    unsafe fn restore_bindings(h: H, force: bool) {
+        let again = with_app(|a| {
+            if !a.watching_sessions {
+                a.watching_sessions = WTSRegisterSessionNotification(h, 0) != 0;
+            }
+            let retry = renew_binding(
+                &mut a.shortcut,
+                a.win_v_wanted,
+                force,
+                |key| key.stop(h),
+                || Shortcut::start(h),
+            );
+            if force && a.backup {
+                UnregisterHotKey(h, 1);
+                a.backup = false;
+            }
+            if !a.backup {
+                a.backup = RegisterHotKey(h, 1, 0x4003, V_KEY) != 0;
+            }
+            retry || !a.watching_sessions || !a.backup
+        })
+        .unwrap_or(true);
+        if again {
+            SetTimer(h, RETRY_KEYS, 5000, 0);
+        } else {
+            KillTimer(h, RETRY_KEYS);
+        }
+        redraw(h);
+    }
     unsafe extern "system" fn window(h: H, m: u32, w: usize, l: isize) -> isize {
         match m {
             0x0002 => {
-                for id in 1..=6 {
+                if with_app(|a| a.watching_sessions) == Some(true) {
+                    WTSUnRegisterSessionNotification(h);
+                }
+                for id in 1..=REBIND {
                     KillTimer(h, id);
                 }
                 RemovePropW(h, wide(VERSION_PROPERTY).as_ptr());
@@ -3571,7 +3814,22 @@ mod win {
                     redraw(h);
                 }
             }
-            _ if m >= 0xc000 && with_app(|a| a.taskbar) == Some(m) => {
+            0x0113 if w == REBIND || w == RETRY_KEYS => {
+                KillTimer(h, w);
+                restore_bindings(h, w == REBIND);
+            }
+            _ if (m == WM_POWERBROADCAST || m == WM_WTSSESSION_CHANGE || m >= 0xc000)
+                && shell_resumed(m, w, with_app(|a| a.taskbar).unwrap_or_default()) =>
+            {
+                // Resume broadcasts often arrive in pairs. Wait briefly for
+                // Explorer and the input desktop before replacing the binding.
+                SetTimer(h, REBIND, 350, 0);
+                if m == WM_POWERBROADCAST {
+                    return 1;
+                }
+                if m == WM_WTSSESSION_CHANGE {
+                    return 0;
+                }
                 if !notify(h, 0) && !notify(h, 1) {
                     SetTimer(h, 2, 2000, 0);
                 }
@@ -3602,7 +3860,7 @@ mod win {
         let _gate = MutexGuard(gate);
         if exists {
             let other = FindWindowW(class_name.as_ptr(), null());
-            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 8 {
+            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 9 {
                 PostMessageW(other, REOPEN, 0, 0);
             } else {
                 return Err("Another version is running. Right-click its tray icon, choose Quit Private Clipboard, then start this version again.".into());
@@ -3650,31 +3908,26 @@ mod win {
             return Err("Could not create the tray icon.".into());
         }
         app.icon = icon;
-        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 8);
+        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 9);
         frame(h, app.colors);
         if AddClipboardFormatListener(h) == 0 {
             return Err("Could not listen for clipboard changes.".into());
         }
         app.sequence = GetClipboardSequenceNumber();
-        if app.win_v_wanted {
-            app.shortcut = Shortcut::start(h);
-        }
-        app.backup = RegisterHotKey(h, 1, 0x4003, V_KEY) != 0;
-        let available = app.shortcut.is_some() || !app.win_v_wanted;
-        let backup = app.backup;
+        let background = std::env::args_os().any(|arg| arg == "--tray");
+        let offer = app.startup.offer_repair(background);
         STATE.with(|state| *state.borrow_mut() = Some(app));
+        restore_bindings(h, false);
         let tray = notify(h, 0);
         if !tray {
             SetTimer(h, 2, 2000, 0);
         }
-        if !available {
-            notice(if backup {
-                "Win + V could not be assigned. Press Ctrl + Alt + V or click the tray icon."
-            } else {
-                "Neither shortcut was available. Use the tray icon to open history."
-            });
-        }
-        if !tray || !available || !std::env::args_os().any(|arg| arg == "--tray") {
+        if !background {
+            show(h, false);
+            if offer {
+                offer_startup_repair(h);
+            }
+        } else if !tray && with_app(|a| a.shortcut.is_none() && !a.backup) == Some(true) {
             show(h, false);
         }
         let mut msg: Msg = zeroed();
@@ -4707,5 +4960,232 @@ mod limits_tests {
         a.capture(Snapshot::Text(text)).unwrap();
         assert_eq!(t.disk().len(), 30);
         assert_eq!(t.disk()[0], "new sample");
+    }
+
+    #[test]
+    fn old_reader_reproduces_reported_dialog_but_new_launch_preserves_both_types() {
+        // Legacy text-only loader from the 0.2 build.
+        fn load_history(path: &Path) -> Result<Vec<String>, String> {
+            let mut items: Vec<String> = match fs::read(path) {
+                Ok(data) => serde_json::from_slice(&data)
+                    .map_err(|_| "Can't read history.json. Your file was left unchanged.")?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.to_string()),
+            };
+            items.truncate(MAX_ITEMS);
+            Ok(items)
+        }
+
+        let t = Temp::new();
+        let file = t.0.join("history.json");
+        fs::write(&file, br#"["sample"]"#).unwrap();
+        assert_eq!(load_history(&file).unwrap(), ["sample"]);
+        let (key, pic) = t.image(10);
+        let raw = serde_json::to_vec(&json!(["sample", pic])).unwrap();
+        fs::write(&file, &raw).unwrap();
+        assert_eq!(
+            load_history(&file).unwrap_err(),
+            "Can't read history.json. Your file was left unchanged."
+        );
+        let (a, n) = load_for_launch(&t.0, open_index, |_| panic!());
+        assert_eq!(n, "");
+        assert_eq!(a.storage, Storage::Primary);
+        assert_eq!(a.items[0], "sample");
+        assert_eq!(a.items[1].key(), Some(key));
+        assert_eq!(fs::read(&file).unwrap(), raw);
+        assert_eq!(t.disk(), vec![json!("sample"), pic]);
+    }
+    #[test]
+    fn windows_utf8_bom_is_supported_on_upgrade() {
+        let t = Temp::new();
+        fs::write(t.0.join("history.json"), b"\xef\xbb\xbf[\"text\"]").unwrap();
+        let (a, _) = load_for_launch(&t.0, open_index, |_| panic!());
+        assert_eq!(a.items[0], "text");
+        assert_eq!(a.storage, Storage::Primary);
+    }
+    #[test]
+    fn transient_read_failure_recovers_before_fallback() {
+        let t = Temp::new();
+        t.older(&rows(3));
+        let raw = fs::read(t.path()).unwrap();
+        fs::write(t.path(), b"partial").unwrap();
+        let mut retries = vec![];
+        let (a, _) = load_for_launch(&t.0, open_index, |ms| {
+            retries.push(ms);
+            if retries.len() == 2 {
+                fs::write(t.path(), &raw).unwrap();
+            }
+        });
+        assert_eq!(retries, [80, 240]);
+        assert_eq!(a.storage, Storage::Primary);
+        assert_eq!(a.items.len(), 3);
+        assert!(!t.0.join("Recovery").exists());
+    }
+    #[test]
+    fn broken_json_supports_thirty_new_items_and_reopen_without_overwrite() {
+        let t = Temp::new();
+        let file = t.0.join("history.json");
+        fs::write(&file, b"[truncated").unwrap();
+        let mut waits = vec![];
+        let (mut a, msg) = load_for_launch(&t.0, open_index, |ms| waits.push(ms));
+        assert_eq!(waits, [80, 240, 480]);
+        assert_eq!(a.storage, Storage::Recovery);
+        assert!(!msg.is_empty());
+        for n in 0..33 {
+            a.capture(Snapshot::Text(format!("test {n}"))).unwrap();
+        }
+        let (reopened, _) = load_for_launch(&t.0, open_index, |_| {});
+        assert_eq!(reopened.items.len(), 30);
+        assert_eq!(reopened.items[0], "test 32");
+        assert_eq!(reopened.items[29], "test 3");
+        assert_eq!(fs::read(&file).unwrap(), b"[truncated");
+        assert!(!t.path().exists());
+    }
+    #[test]
+    fn recovery_clear_cannot_touch_primary_images_or_broken_index() {
+        let t = Temp::new();
+        let (key, _) = t.image(48);
+        let png = fs::read(img_path(&t.path(), key, false)).unwrap();
+        fs::write(t.path(), b"invalid").unwrap();
+        fs::write(t.0.join("history.json"), br#"["stale"]"#).unwrap();
+        let (mut a, _) = load_for_launch(&t.0, open_index, |_| {});
+        assert_eq!(a.storage, Storage::Recovery);
+        assert!(a.items.is_empty());
+        a.capture(Snapshot::Encoded(png.clone())).unwrap();
+        assert!(img_path(&a.path, key, false).exists());
+        a.clear(a.revision).unwrap();
+        assert!(!img_path(&a.path, key, false).exists());
+        assert_eq!(fs::read(img_path(&t.path(), key, false)).unwrap(), png);
+        assert!(img_path(&t.path(), key, true).exists());
+        assert_eq!(fs::read(t.path()).unwrap(), b"invalid");
+    }
+    #[test]
+    fn healthy_index_beats_bad_json_and_keeps_recovery_separate() {
+        let t = Temp::new();
+        fs::write(t.0.join("history.json"), b"invalid").unwrap();
+        let (mut a, _) = load_for_launch(&t.0, open_index, |_| {});
+        a.capture(Snapshot::Text("temp".into())).unwrap();
+        let saved = fs::read(&a.path).unwrap();
+        t.older(&rows(2));
+        let (b, _) = load_for_launch(&t.0, open_index, |_| panic!());
+        assert_eq!(b.storage, Storage::Primary);
+        assert_eq!(b.items.len(), 2);
+        assert_eq!(fs::read(&a.path).unwrap(), saved);
+    }
+    #[test]
+    fn both_indexes_unreadable_allows_text_session_without_writes() {
+        let t = Temp::new();
+        let other = t.0.join("Recovery/history.dpapi");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for f in [t.path(), other.clone()] {
+            fs::write(f, b"invalid").unwrap();
+        }
+        let (mut a, _) = load_for_launch(&t.0, open_index, |_| {});
+        assert_eq!(a.storage, Storage::Memory);
+        a.capture(Snapshot::Text("session".into())).unwrap();
+        assert_eq!(a.items[0], "session");
+        assert!(a.capture(Snapshot::Encoded(vec![])).is_err());
+        a.clear(a.revision).unwrap();
+        for f in [t.path(), other] {
+            assert_eq!(fs::read(f).unwrap(), b"invalid");
+        }
+    }
+    #[test]
+    fn preferences_are_not_replaced_at_launch_and_win_v_opt_out_survives() {
+        let t = Temp::new();
+        let path = t.0.join("preferences.json");
+        fs::write(&path, b"bad").unwrap();
+        let (p, ok) = launch_preferences(&t.0);
+        assert!(!ok && p.paused && p.win_v);
+        assert_eq!(fs::read(&path).unwrap(), b"bad");
+        fs::write(&path, br#"{"win_v":false}"#).unwrap();
+        let (p, ok) = launch_preferences(&t.0);
+        assert!(!ok && p.paused && !p.win_v);
+        p.save(&t.0).unwrap();
+        assert_eq!(launch_preferences(&t.0), (p, true));
+    }
+    #[test]
+    fn moved_exe_offers_sign_in_fix_only_on_manual_launch() {
+        let exe = r"C:\Apps\Private Clipboard\clipboard_tray.exe";
+        assert_eq!(
+            classify_command(
+                r#""c:\apps\Private Clipboard\CLIPBOARD_TRAY.exe" --tray"#,
+                exe
+            ),
+            SignIn::Here
+        );
+        let moved = classify_command(r#""C:\Old\clipboard_tray.exe" --tray"#, exe);
+        assert_eq!(moved, SignIn::Elsewhere);
+        assert!(moved.offer_repair(false));
+        assert!(!moved.offer_repair(true));
+        assert_eq!(moved.label(), "Fix");
+    }
+    #[test]
+    fn disabled_or_unrecognized_startup_does_not_prompt() {
+        for cmd in [
+            "",
+            r#""C:\bin\other.exe" --tray"#,
+            r#""C:\old\clipboard_tray.exe" --extra --tray"#,
+        ] {
+            let s = classify_command(cmd, "new");
+            assert!(matches!(s, SignIn::Unknown | SignIn::Off));
+            assert!(!s.offer_repair(false));
+        }
+    }
+    #[test]
+    fn wake_unlock_and_explorer_restart_are_distinct_from_lock_and_suspend() {
+        for (msg, w) in [(0x218, 6), (0x218, 7), (0x218, 18), (0x2b1, 8), (0xc121, 0)] {
+            assert!(shell_resumed(msg, w, 0xc121));
+        }
+        for (msg, w) in [(0x218, 4), (0x2b1, 7), (0xc123, 0), (0, 0)] {
+            assert!(!shell_resumed(msg, w, 0xc121));
+        }
+        assert!(!shell_resumed(0, 0, 0));
+    }
+    #[test]
+    fn retry_after_resume_replaces_stale_binding_only_once() {
+        let mut slot = Some(1);
+        assert!(renew_binding(
+            &mut slot,
+            true,
+            true,
+            |id| assert_eq!(id, 1),
+            || None
+        ));
+        assert!(slot.is_none());
+        assert!(!renew_binding(
+            &mut slot,
+            true,
+            false,
+            |_| panic!(),
+            || Some(2)
+        ));
+        assert!(!renew_binding(
+            &mut slot,
+            true,
+            false,
+            |_| panic!(),
+            || panic!()
+        ));
+        assert_eq!(slot, Some(2));
+    }
+    #[test]
+    fn no_shortcut_reactivation_after_opt_out() {
+        let mut slot = Some(1);
+        assert!(!renew_binding(
+            &mut slot,
+            false,
+            true,
+            |id| assert_eq!(id, 1),
+            || panic!()
+        ));
+        assert!(slot.is_none());
+        assert!(!renew_binding(
+            &mut slot,
+            false,
+            false,
+            |_| panic!(),
+            || panic!()
+        ));
     }
 }
