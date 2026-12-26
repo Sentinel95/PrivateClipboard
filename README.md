@@ -5,9 +5,9 @@ Keep up to 30 recent text snippets and images on your computer. Open history fro
 | Platform | Download | Open history | Paste |
 | --- | --- | --- | --- |
 | macOS 13 or later, Apple silicon and Intel | [PrivateClipboard.dmg](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.dmg) | Option + Command + V | Command + V |
-| Windows 11 x64 | [PrivateClipboard.zip](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.zip) | Win + V | Ctrl + V |
+| Windows 11 x64 | [PrivateClipboard.zip](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.1/PrivateClipboard.zip) | Win + V | Ctrl + V |
 
-[Release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
+[Windows release notes and checksum](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.1) · [Mac release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
 
 ## macOS
 
@@ -24,7 +24,13 @@ The Rust engine encrypts local history with a key stored in macOS Keychain. Text
 3. Press **Win + V**. Pick the screenshot and paste it into Paint with **Ctrl + V**. Reopen the panel to retrieve the text.
 4. Open **Settings** from the three dots to enable **Start at sign-in**, pause capture or change the Win + V setting.
 
-**Upgrading** — Save older items you want to keep before opening the update. The first launch trims active history to the newest 30 entries. Quit the old app from the tray and replace the executable in the same folder to keep your sign-in shortcut working.
+**Upgrading** — Save older items you want to keep before opening the update. The first launch trims active history to the newest 30 entries. Quit the old app from the tray and replace the executable in the same folder. If you moved it, open the new copy and choose **Yes** when asked to update the sign-in path. Press **F10** to check **Start at sign-in** and **Use Win + V**. If the startup entry shows **Fix**, click it to use the current copy.
+
+### Startup and wake recovery
+
+Private Clipboard refreshes its shortcuts after sleep, unlock and Explorer restarts. If registration fails, it retries every five seconds. You can also open the panel from the tray or with **Ctrl + Alt + V** if available.
+
+If the history file stays unreadable after retries, the app opens a separate **Recovery history** and leaves the original files in place. Once the main history is readable, it takes priority on the next launch. The two lists stay separate. If both locations fail, the app keeps text only until it exits. Leave the original files in place, including `history.json`.
 
 ### What the Windows app remembers
 
@@ -61,6 +67,7 @@ The app stores its files under `%LOCALAPPDATA%\PrivateClipboard`.
 | `history.dpapi` | Text and image index encrypted with Windows DPAPI for the current user. Software running under that account may still read it. |
 | `Images` | Cached PNGs and thumbnails, stored unencrypted |
 | `preferences.json` | App settings, stored unencrypted |
+| `Recovery` | Separate DPAPI index and unencrypted image cache used when the main history is unavailable |
 
 **Clear history** removes the active entries and cached images. Your original files and the current Windows clipboard stay intact. Legacy recovery files `history.json` and `passwords.dpapi` remain on disk if you upgraded from an older build. The old JSON file may contain plaintext.
 
@@ -80,6 +87,6 @@ cargo build --release --locked --bin clipboard_tray
 Start-Process .\target\release\clipboard_tray.exe
 ```
 
-The source and tests are in [src/bin/clipboard_tray.rs](src/bin/clipboard_tray.rs). The portable tests cover image and text storage, thumbnail recovery, keyboard handling, themes, and failed writes. The app itself requires Windows. Test shortcut behavior and pasting in a live Windows session.
+The source and tests are in [src/bin/clipboard_tray.rs](src/bin/clipboard_tray.rs). The portable tests cover image and text storage, thumbnail recovery, keyboard handling, themes, startup paths, failed writes and recovery after wake. The app itself requires Windows. Test shortcut behavior and pasting in a live Windows session.
 
 Third-party dependency notices are included in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The Windows download includes the Rust runtime notices.
