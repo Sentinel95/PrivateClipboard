@@ -1,6 +1,6 @@
-// Private Clipboard 0.8.1 | Windows 11 x64 | Rust 2024
-// Drop-in source for src/bin/clipboard_tray.rs. Uses image and serde_json per the packaged Cargo.toml.
-// This program stays visible in the tray and keeps a local Windows-protected text index and local image cache.
+// Private Clipboard 0.9.5 | Windows 11 x64 | Rust 2024
+// The EXE and adaptive tray share the same clipboard artwork.
+// This program stays visible in the tray and keeps an encrypted local history.
 // Win+V uses RegisterHotKey where possible, otherwise a shortcut filter while enabled.
 // No typed text is logged. No network calls. Sign-in launch is opt-in.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -9,13 +9,26 @@
 
 use std::{fs, io, path::Path};
 
+#[path = "clipboard_tray/icon.rs"]
+mod icon;
+
 const ROWS: usize = 4;
 const WIDTH: i32 = 402;
-const HEIGHT: i32 = 510;
-const FIRST: i32 = 82;
+const HEIGHT: i32 = 554;
+const FIRST: i32 = 126;
+#[path = "clipboard_tray/search.rs"]
+mod search;
+#[cfg(windows)]
+use search::Search;
 const STEP: i32 = 94;
 const CARD: i32 = 88;
-const MAX_ITEMS: usize = 30;
+#[path = "clipboard_tray/archive.rs"]
+mod archive;
+#[path = "clipboard_tray/vault.rs"]
+mod vault;
+use archive::legacy_dimensions;
+#[cfg(test)]
+use archive::{load_history, store};
 const NAME: &str = "Private Clipboard";
 fn tray_tooltip() -> [u16; 128] {
     let mut tip = [0; 128];
@@ -25,7 +38,8 @@ fn tray_tooltip() -> [u16; 128] {
     tip
 }
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const SETTINGS: usize = 6;
+const SETTINGS: usize = 5;
+const CLEAR_BUTTON: (i32, i32, i32, i32) = (262, 48, 120, 26);
 const OPTION_STEP: i32 = 62;
 const V_KEY: u32 = 0x56;
 
@@ -134,15 +148,6 @@ impl WinV {
         }
     }
 }
-fn shortcut_label(main: bool, backup: bool) -> &'static str {
-    if main {
-        "Win + V"
-    } else if backup {
-        "Ctrl + Alt + V"
-    } else {
-        "Tray only"
-    }
-}
 fn row_at(x: i32, y: i32) -> Option<usize> {
     if !(14..WIDTH - 14).contains(&x) || y < FIRST {
         return None;
@@ -160,6 +165,8 @@ fn option_at(x: i32, y: i32) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Close,
+    ClearSearch,
+    ClearHistory(u64),
     More,
     Resume,
     Current(u32),
@@ -174,7 +181,7 @@ fn target(
     len: usize,
     revision: u64,
 ) -> Option<Target> {
-    if (8..49).contains(&y) {
+    if (8..46).contains(&y) {
         if (WIDTH - 49..WIDTH - 5).contains(&x) {
             return Some(Target::Close);
         }
@@ -184,6 +191,10 @@ fn target(
     }
     if settings {
         return option_at(x, y).map(Target::Option);
+    }
+    let (left, top, w, h) = CLEAR_BUTTON;
+    if (left..left + w).contains(&x) && (top..top + h).contains(&y) {
+        return Some(Target::ClearHistory(revision));
     }
     let i = first + row_at(x, y)?;
     (i < len).then_some(Target::Entry(i, revision))
@@ -265,15 +276,10 @@ fn palette(dark: bool, accent: u32, taskbar_light: bool) -> Palette {
         (0xf3f3f3, 0xffffff, 0x191919, 0x595959, 0xdedede)
     };
     let pick = mix(card, accent, if dark { 21 } else { 13 });
-    let icon = if taskbar_light {
-        legible(accent, 0xffffff, 0x111111)
+    let (icon, icon_ink) = if taskbar_light {
+        (icon::SHELL_BODY, 0xffffff)
     } else {
-        legible(accent, 0x202020, 0xffffff)
-    };
-    let icon_ink = if contrast(icon, 0) > contrast(icon, 0xffffff) {
-        0
-    } else {
-        0xffffff
+        (0xffffff, 0)
     };
     Palette {
         bg,
@@ -302,8 +308,16 @@ fn high_palette(bg: u32, fg: u32, sel: u32, sel_fg: u32) -> Palette {
         pick: sel,
         pick_ink: sel_fg,
         pick_accent: sel_fg,
-        icon: fg,
-        icon_ink: bg,
+        icon: if luminance(bg) < luminance(fg) {
+            0xffffff
+        } else {
+            0
+        },
+        icon_ink: if luminance(bg) < luminance(fg) {
+            0
+        } else {
+            0xffffff
+        },
         high: true,
         dark: luminance(bg) < luminance(fg),
     }
@@ -319,7 +333,7 @@ const MAX_SIDE: u32 = 16_384;
 const MAX_PIXELS: u64 = 36_000_000;
 const MAX_RAW: usize = 144 * 1024 * 1024;
 const MAX_PNG: usize = 48 * 1024 * 1024;
-const MAX_CACHE: u64 = 256 * 1024 * 1024;
+
 const THUMB_W: u32 = 312;
 const THUMB_H: u32 = 148;
 const TOO_BIG: &str = "Image too large for history.";
@@ -333,8 +347,8 @@ struct Picture {
     key: u64,
     w: u32,
     h: u32,
-    size: u64,
-    thumb: RgbaImage,
+    id: i64,
+    secret: vault::Key,
 }
 #[derive(Clone, Debug)]
 enum Entry {
@@ -613,64 +627,8 @@ fn img_path(path: &Path, id: u64, thumb: bool) -> PathBuf {
     let suffix = if thumb { ".thumb.png" } else { ".png" };
     img_dir(path).join(format!("clip-{id:016x}{suffix}"))
 }
-fn save_binary(path: &Path, data: &[u8]) -> ClipResult<()> {
-    let tmp = path.with_extension("part");
-    if fs::write(&tmp, data)
-        .and_then(|_| fs::rename(&tmp, path))
-        .is_err()
-    {
-        let _ = fs::remove_file(tmp);
-        return Err(IO_ERROR);
-    }
-    Ok(())
-}
-fn remove_files(path: &Path, id: u64) -> bool {
-    let mut ok = true;
-    for thumb in [false, true] {
-        if let Err(e) = fs::remove_file(img_path(path, id, thumb))
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            ok = false;
-        }
-    }
-    ok
-}
-fn write_picture(path: &Path, img: RgbaImage) -> ClipResult<Entry> {
-    let (w, h) = img.dimensions();
-    dimensions(w, h, MAX_PIXELS)?;
-    let thumb = make_thumb(&img);
-    let png = encode_png(&img)?;
-    let small = encode_png(&thumb)?;
-    let size = (png.len() + small.len()) as u64;
-    let mut key = fingerprint(&png);
-    fs::create_dir_all(img_dir(path)).map_err(|_| IO_ERROR)?;
-    // A matching fingerprint alone is insufficient to consider two images equal.
-    loop {
-        let full = img_path(path, key, false);
-        if !full.try_exists().map_err(|_| IO_ERROR)? {
-            save_binary(&full, &png)?;
-            if let Err(e) = save_binary(&img_path(path, key, true), &small) {
-                remove_files(path, key);
-                return Err(e);
-            }
-            break;
-        }
-        if read_limited(&full, MAX_PNG).is_ok_and(|bytes| bytes == png) {
-            save_binary(&img_path(path, key, true), &small)?;
-            break;
-        }
-        key = key.wrapping_add(1);
-    }
-    Ok(Entry::Image(Arc::new(Picture {
-        key,
-        w,
-        h,
-        size,
-        thumb,
-    })))
-}
 fn restore_picture(path: &Path, pic: &Picture) -> ClipResult<(Vec<u8>, Vec<u8>)> {
-    let bytes = read_limited(&img_path(path, pic.key, false), MAX_PNG)?;
+    let bytes = pic.bytes(path, false)?;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(MISSING);
     }
@@ -699,183 +657,11 @@ fn history_permitted(flag: &[u8]) -> bool {
 }
 // The encrypted index has just two kinds of entries, text and pictures.
 // Picture references hold numeric IDs and never arbitrary input paths.
-fn store(path: &Path, items: &[Entry]) -> io::Result<()> {
-    use serde_json::Value;
-    let list: Vec<Value> = items
-        .iter()
-        .take(MAX_ITEMS)
-        .map(|e| match e {
-            Entry::Text(s) => Value::String(s.to_string()),
-            Entry::Image(p) => serde_json::json!({"image":p.key,"width":p.w,"height":p.h}),
-        })
-        .collect();
-    #[cfg(windows)]
-    {
-        let mut bytes = Sensitive(serde_json::to_vec(&list).map_err(io::Error::other)?);
-        let protected = win::seal_data(&mut bytes.0).map_err(io::Error::other)?;
-        write_index(path, &protected.0)
-    }
-    #[cfg(not(windows))]
-    {
-        #[cfg(test)]
-        if path.extension().is_some_and(|e| e == "dpapi") {
-            // Stand-in for the Windows-only API in portable file lifecycle tests.
-            return write_index(path, &serde_json::to_vec(&list).map_err(io::Error::other)?);
-        }
-        write_json(path, |out| serde_json::to_writer_pretty(out, &list))
-    }
-}
-fn load_picture(path: &Path, key: u64, w: u32, h: u32) -> ClipResult<Picture> {
-    dimensions(w, h, MAX_PIXELS)?;
-    let full = img_path(path, key, false);
-    let small = img_path(path, key, true);
-    let mut size = full.metadata().map_err(|_| MISSING)?.len();
-    if size > MAX_PNG as u64 || size == 0 {
-        return Err(MISSING);
-    }
-    let thumb = match read_limited(&small, 512 * 1024)
-        .and_then(|b| decode_blob(&b, (THUMB_W * THUMB_H) as u64))
-    {
-        Ok(t) if t.width() <= THUMB_W && t.height() <= THUMB_H => t,
-        _ => {
-            let img = decode_blob(&read_limited(&full, MAX_PNG)?, MAX_PIXELS)?;
-            if img.dimensions() != (w, h) {
-                return Err(MISSING);
-            }
-            let t = make_thumb(&img);
-            let _ = save_binary(&small, &encode_png(&t)?);
-            t
-        }
-    };
-    size += small.metadata().map(|m| m.len()).unwrap_or(0);
-    Ok(Picture {
-        key,
-        w,
-        h,
-        size,
-        thumb,
-    })
-}
-#[derive(Default)]
-struct LoadedHistory {
-    items: Vec<Entry>,
-    over_limit: bool,
-    discarded_images: Vec<u64>,
-}
-#[cfg(test)]
-fn load_history(path: &Path) -> Result<Vec<Entry>, String> {
-    read_history(path).map(|d| d.items)
-}
-fn read_history(path: &Path) -> Result<LoadedHistory, String> {
-    const BAD: &str = "Cannot read history. Your file was left unchanged.";
-    let records: Vec<serde_json::Value> = match fs::read(path) {
-        Ok(d) => {
-            let mut bytes = Sensitive(d);
-            if let Some(data) = bytes.0.strip_prefix(INDEX_HEADER) {
-                let mut input = data.to_vec();
-                bytes = open_index(&mut input).map_err(|_| BAD)?;
-            } else if path.extension().is_some_and(|v| v == "dpapi") {
-                return Err(BAD.into());
-            }
-            serde_json::from_slice(bytes.0.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes.0))
-                .map_err(|_| BAD)?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LoadedHistory::default()),
-        Err(e) => return Err(e.to_string()),
-    };
-    // On-disk order is newest first. Validate even the overflow records
-    // before replacing an old file, but don't load thumbnails we will drop.
-    let mut loaded = LoadedHistory {
-        over_limit: records.len() > MAX_ITEMS,
-        ..Default::default()
-    };
-    for value in records {
-        if let serde_json::Value::String(s) = value {
-            if loaded.items.len() < MAX_ITEMS {
-                loaded.items.push(Entry::from(s));
-            }
-            continue;
-        }
-        let key = value["image"].as_u64().ok_or(BAD)?;
-        let dim = |name: &str| {
-            value[name]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or(BAD)
-        };
-        let (w, h) = (dim("width")?, dim("height")?);
-        if loaded.items.len() >= MAX_ITEMS {
-            loaded.discarded_images.push(key);
-        } else if let Ok(p) = load_picture(path, key, w, h) {
-            loaded.items.push(Entry::Image(Arc::new(p)));
-        }
-    }
-    Ok(loaded)
-}
-// Remove only the app-owned files for records we explicitly dropped.
-// A still-referenced image must survive even if an old index duplicated it.
-fn prune_discarded(path: &Path, items: &[Entry], ids: &[u64]) -> bool {
-    let mut ok = true;
-    for &key in ids {
-        if !items.iter().any(|e| e.key() == Some(key)) {
-            ok &= remove_files(path, key);
-        }
-    }
-    ok
-}
-fn trim(items: &mut Vec<Entry>, budget: u64) {
-    items.truncate(MAX_ITEMS);
-    let mut remaining = budget;
-    items.retain(|e| {
-        if let Entry::Image(p) = e {
-            if p.size > remaining {
-                return false;
-            }
-            remaining -= p.size;
-        }
-        true
-    });
-}
 fn add_item(items: &mut Vec<Entry>, item: Entry) {
-    items.retain(|e| e != &item);
+    if let Some(i) = items.iter().position(|e| e == &item) {
+        items.remove(i);
+    }
     items.insert(0, item);
-    trim(items, MAX_CACHE);
-}
-fn managed_key(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix("clip-")?;
-    let (prefix, suffix) = rest.split_once('.')?;
-    if prefix.len() != 16
-        || !prefix.bytes().all(|v| v.is_ascii_hexdigit())
-        || !matches!(suffix, "png" | "thumb.png" | "part" | "thumb.part")
-    {
-        return None;
-    }
-    u64::from_str_radix(prefix, 16).ok()
-}
-fn clean_cache(path: &Path, entries: &[Entry]) -> bool {
-    let files = match fs::read_dir(img_dir(path)) {
-        Ok(list) => list,
-        Err(e) => return e.kind() == io::ErrorKind::NotFound,
-    };
-    let mut ok = true;
-    for file in files {
-        let Ok(f) = file else {
-            ok = false;
-            continue;
-        };
-        let name = f.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(key) = managed_key(name) else {
-            continue;
-        };
-        if !name.ends_with(".part") && entries.iter().any(|e| e.key() == Some(key)) {
-            continue;
-        }
-        if fs::remove_file(f.path()).is_err() {
-            ok = false;
-        }
-    }
-    ok
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Storage {
@@ -884,110 +670,11 @@ enum Storage {
     Memory,
 }
 struct Archive {
+    vault: Option<vault::Vault>,
     storage: Storage,
     path: PathBuf,
     items: Vec<Entry>,
     revision: u64,
-}
-impl Archive {
-    #[cfg(test)]
-    fn open(path: PathBuf) -> Result<Self, String> {
-        let (archive, _) = Self::open_with_notice(path)?;
-        Ok(archive)
-    }
-    fn open_with_notice(path: PathBuf) -> Result<(Self, &'static str), String> {
-        let loaded = read_history(&path)?;
-        let mut notice = "";
-        if loaded.over_limit {
-            // Commit the smaller index before touching the old image cache.
-            store(&path, &loaded.items)
-                .map_err(|_| "Could not shorten history. Original file left intact.".to_owned())?;
-            if !prune_discarded(&path, &loaded.items, &loaded.discarded_images) {
-                notice = "Some old cached images could not be removed.";
-            }
-        }
-        Ok((
-            Self {
-                storage: Storage::Primary,
-                path,
-                items: loaded.items,
-                revision: 0,
-            },
-            notice,
-        ))
-    }
-    fn commit(&mut self, mut next: Vec<Entry>) -> ClipResult<()> {
-        trim(&mut next, MAX_CACHE);
-        if self.storage == Storage::Memory {
-            self.items = next;
-            self.revision = self.revision.wrapping_add(1);
-            return Ok(());
-        }
-        if store(&self.path, &next).is_err() {
-            for key in next.iter().filter_map(Entry::key) {
-                if !self.items.iter().any(|e| e.key() == Some(key)) {
-                    remove_files(&self.path, key);
-                }
-            }
-            return Err(IO_ERROR);
-        }
-        let prior = std::mem::replace(&mut self.items, next);
-        self.revision = self.revision.wrapping_add(1);
-        let mut cleaned = true;
-        for key in prior.iter().filter_map(Entry::key) {
-            if !self.items.iter().any(|e| e.key() == Some(key)) {
-                cleaned &= remove_files(&self.path, key);
-            }
-        }
-        if self.items.is_empty() {
-            cleaned = clean_cache(&self.path, &self.items);
-        }
-        if !cleaned {
-            return Err("Some image files could not be removed.");
-        }
-        Ok(())
-    }
-    fn capture(&mut self, source: Snapshot) -> ClipResult<()> {
-        if self.storage == Storage::Memory && !matches!(&source, Snapshot::Text(_)) {
-            return Err("Storage unavailable. Text only this session.");
-        }
-        let item = match source {
-            Snapshot::Text(text) => {
-                if text.is_empty() {
-                    return Ok(());
-                }
-                if text.len() > MAX_BYTES {
-                    return Err("Skipped text larger than 2 MB.");
-                }
-                Entry::from(text)
-            }
-            Snapshot::Encoded(data) => write_picture(&self.path, decode_blob(&data, MAX_PIXELS)?)?,
-            Snapshot::Dib(data) => write_picture(&self.path, decode_dib(&data)?)?,
-            Snapshot::LocalFile(path) => {
-                if image_format(&path).is_none() {
-                    return Ok(());
-                }
-                #[cfg(windows)]
-                if !win::local_image(&path) {
-                    return Ok(());
-                }
-                let data = read_limited(&path, MAX_PNG)?;
-                write_picture(&self.path, decode_blob(&data, MAX_PIXELS)?)?
-            }
-        };
-        if self.items.first() == Some(&item) {
-            return Ok(());
-        }
-        let mut next = self.items.clone();
-        add_item(&mut next, item);
-        self.commit(next)
-    }
-    fn clear(&mut self, revision: u64) -> ClipResult<()> {
-        if self.revision != revision {
-            return Err("New item arrived. Confirm again to clear.");
-        }
-        self.commit(Vec::new())
-    }
 }
 enum Work {
     Add(Snapshot),
@@ -1003,7 +690,7 @@ impl Work {
 }
 struct Update {
     revision: u64,
-    items: Vec<Entry>,
+    newest: Option<Entry>,
     cost: usize,
     result: ClipResult<()>,
     cleared: bool,
@@ -1034,7 +721,7 @@ impl Worker {
                         .unwrap_or(Err(INVALID));
                     let update = Update {
                         revision: archive.revision,
-                        items: archive.items.clone(),
+                        newest: archive.items.first().cloned(),
                         result,
                         cost,
                         cleared,
@@ -1087,8 +774,7 @@ impl Drop for Worker {
 }
 
 const INDEX_HEADER: &[u8] = b"PrivateClipboard history 6\0";
-// Allow decryption of the previous release's largest index before
-// reducing the stored list. This is a read-size limit, not a retention limit.
+// Bound individual legacy files only. The current database grows per row.
 const MAX_INDEX: usize = MAX_BYTES * 100 * 6 + 4 * 1024 * 1024;
 fn wipe<T: Copy + Default>(buf: &mut [T]) {
     for n in buf {
@@ -1140,6 +826,7 @@ fn open_index(buf: &mut [u8]) -> ClipResult<Sensitive> {
         Err("Windows is required to open history.")
     }
 }
+#[cfg(test)]
 fn write_index(path: &Path, protected: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let temp = path.with_extension("tray.tmp");
@@ -1178,9 +865,7 @@ fn legacy_texts(raw: &[u8]) -> ClipResult<Vec<Entry>> {
         if !data.ends_with(&[0, 0]) || data[..len * 2 - 2].chunks_exact(2).any(|c| c == [0, 0]) {
             return Err(BAD);
         }
-        if items.len() < MAX_ITEMS {
-            items.push(Entry::from(clipboard_text(data)?));
-        }
+        items.push(Entry::from(clipboard_text(data)?));
         rest = &body[len * 2..];
     }
     if !rest.is_empty() {
@@ -1188,57 +873,7 @@ fn legacy_texts(raw: &[u8]) -> ClipResult<Vec<Entry>> {
     }
     Ok(items)
 }
-fn merge_history(items: &mut Vec<Entry>, older: Vec<Entry>) {
-    for entry in older {
-        if items.len() >= MAX_ITEMS {
-            break;
-        }
-        if !items.contains(&entry) {
-            items.push(entry);
-        }
-    }
-}
 type OpenOldFile = fn(&mut [u8]) -> ClipResult<Sensitive>;
-impl Archive {
-    fn upgrade(path: PathBuf, open_old: OpenOldFile) -> Result<(Self, &'static str), String> {
-        if path.try_exists().map_err(|e| e.to_string())? {
-            return Self::open_with_notice(path);
-        }
-        let mut loaded = read_history(&path.with_file_name("history.json"))?;
-        let mut items = std::mem::take(&mut loaded.items);
-        let old = path.with_file_name("passwords.dpapi");
-        let mut warning = "";
-        if old.try_exists().unwrap_or(true) {
-            let imported = read_limited(&old, 16 * 1024 * 1024)
-                .and_then(|mut bytes| open_old(&mut bytes))
-                .and_then(|clear| legacy_texts(&clear.0));
-            match imported {
-                Ok(older) => {
-                    let available = MAX_ITEMS.saturating_sub(items.len());
-                    if older.iter().filter(|e| !items.contains(e)).count() > available {
-                        warning = "Some older items remain in the old file.";
-                    }
-                    merge_history(&mut items, older);
-                }
-                Err(_) => warning = "Old history unavailable. It was left intact.",
-            }
-        }
-        store(&path, &items)
-            .map_err(|_| "Could not save the new history. Older files are unchanged.".to_owned())?;
-        if !prune_discarded(&path, &items, &loaded.discarded_images) {
-            warning = "Some old cached images could not be removed.";
-        }
-        Ok((
-            Self {
-                storage: Storage::Primary,
-                path,
-                items,
-                revision: 0,
-            },
-            warning,
-        ))
-    }
-}
 // A failed migration must never prevent the message loop from starting.
 // Retry temporary share/DPAPI errors. Use a separate index AND picture folder
 // if they persist. Never fall back to stale legacy data after a DPAPI error.
@@ -1277,6 +912,7 @@ fn load_for_launch(
     }
     (
         Archive {
+            vault: None,
             storage: Storage::Memory,
             path,
             items: Vec::new(),
@@ -1536,6 +1172,7 @@ mod win {
     }
     #[repr(C)]
     struct Class {
+        size: u32,
         style: u32,
         proc: unsafe extern "system" fn(H, u32, usize, isize) -> isize,
         cls_extra: i32,
@@ -1546,6 +1183,7 @@ mod win {
         background: H,
         menu: *const u16,
         name: *const u16,
+        small_icon: H,
     }
     #[repr(C)]
     struct Tray {
@@ -1568,7 +1206,7 @@ mod win {
     #[cfg(target_pointer_width = "64")]
     const _: () = {
         assert!(size_of::<Tray>() == 976);
-        assert!(size_of::<Class>() == 72);
+        assert!(size_of::<Class>() == 80);
         assert!(size_of::<Paint>() == 72);
         assert!(size_of::<Msg>() == 48);
     };
@@ -1587,7 +1225,7 @@ mod win {
     unsafe extern "system" {
         fn SetProcessDPIAware() -> i32;
         fn GetDpiForSystem() -> u32;
-        fn RegisterClassW(c: *const Class) -> u16;
+        fn RegisterClassExW(c: *const Class) -> u16;
         fn CreateWindowExW(
             ex: u32,
             cls: *const u16,
@@ -1617,10 +1255,23 @@ mod win {
         -> i32;
         fn SetForegroundWindow(h: H) -> i32;
         fn GetForegroundWindow() -> H;
+        fn GetFocus() -> H;
+        fn SetFocus(h: H) -> H;
+        fn ScreenToClient(h: H, pt: *mut Point) -> i32;
+        fn SetCursor(cursor: H) -> H;
         fn GetKeyState(key: i32) -> i16;
         fn GetCursorPos(p: *mut Point) -> i32;
         fn MonitorFromPoint(p: Point, flags: u32) -> H;
         fn GetMonitorInfoW(mon: H, m: *mut Monitor) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn LoadImageW(
+            instance: H,
+            name: *const u16,
+            kind: u32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> H;
         fn LoadCursorW(inst: H, id: *const u16) -> H;
         fn CreateIcon(
             inst: H,
@@ -1670,6 +1321,8 @@ mod win {
         ) -> i32;
         fn SetBkMode(dc: H, mode: i32) -> i32;
         fn SetTextColor(dc: H, c: u32) -> u32;
+        fn SetBkColor(dc: H, c: u32) -> u32;
+        fn SetDCBrushColor(dc: H, c: u32) -> u32;
         fn CreateFontW(
             height: i32,
             width: i32,
@@ -1694,7 +1347,7 @@ mod win {
     const BLUR: u32 = 0x8003;
     const TOGGLE: u32 = 0x8004;
     const REFRESH: u32 = 0x8005;
-    const VERSION_PROPERTY: &str = "PrivateClipboard.Resume9";
+    const VERSION_PROPERTY: &str = "PrivateClipboard.Resume15";
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
@@ -1940,7 +1593,7 @@ mod win {
         let (default_dark, accent) = ui_colors().unwrap_or_else(|| {
             let (mut argb, mut opaque) = (0, 0);
             if DwmGetColorizationColor(&mut argb, &mut opaque) < 0 {
-                argb = 0x0067c0;
+                argb = 0x737373;
             }
             (false, argb & 0xffffff)
         });
@@ -1978,6 +1631,9 @@ mod win {
         if old != 0 {
             notify(h, 1);
             DestroyIcon(old);
+        }
+        if let Some(edit) = with_app(|a| a.field.hwnd) {
+            InvalidateRect(edit, null(), 1);
         }
         redraw(h);
     }
@@ -2398,7 +2054,11 @@ mod win {
         drop(open);
         Ok(sequence)
     }
+    include!("clipboard_tray/field.rs");
     struct App {
+        search: Search,
+        field: Field,
+        thumbs: RefCell<std::collections::HashMap<i64, RgbaImage>>,
         live: LiveView,
         path: PathBuf,
         items: Vec<Entry>,
@@ -2471,6 +2131,9 @@ mod win {
                 return Err("Could not initialize privacy filters.".into());
             }
             Ok(Self {
+                search: Search::default(),
+                field: Field::default(),
+                thumbs: RefCell::default(),
                 live: LiveView::default(),
                 path,
                 items,
@@ -2512,9 +2175,6 @@ mod win {
                 self.problem = "Setting changed for this session only.".into();
             }
         }
-        fn shortcut_text(&self) -> &'static str {
-            shortcut_label(self.shortcut.is_some(), self.backup)
-        }
         fn select(&mut self, index: usize) {
             (self.selected, self.first) = selected_range(index, self.first, self.list_len());
         }
@@ -2527,10 +2187,23 @@ mod win {
             while let Some(update) = self.worker.poll() {
                 if self.revision != update.revision {
                     self.revision = update.revision;
-                    self.items = update.items;
-                    if self.live.row.as_ref().is_some_and(|row|matches!(self.items.first(),Some(Entry::Text(text)) if text.as_ref()==row.text)){
-                    self.clear_live();
-                }
+                    if let Some(item) = update.newest {
+                        add_item(&mut self.items, item);
+                    } else {
+                        self.items.clear();
+                    }
+                    self.search.refresh(&self.items);
+                    self.pressed = None;
+                    if update.cleared {
+                        self.thumbs.borrow_mut().clear();
+                        self.search.reset();
+                    }
+                    if let (Some(row), Some(Entry::Text(text))) =
+                        (&self.live.row, self.items.first())
+                        && text.as_ref() == row.text
+                    {
+                        self.clear_live();
+                    }
                     self.select(0);
                 }
                 match update.result {
@@ -2544,11 +2217,23 @@ mod win {
                 }
             }
         }
+        fn over_search(&self, x: i32, y: i32) -> bool {
+            !self.settings
+                && !self.modal
+                && search::text_area(x * 96 / self.dpi, y * 96 / self.dpi, self.search.active())
+        }
         fn hit(&self, l: isize) -> Option<Target> {
             let x = (l as i16 as i32) * 96 / self.dpi;
             let y = ((l >> 16) as i16 as i32) * 96 / self.dpi;
             if resume_at(x, y, self.paused, self.settings) {
                 return Some(Target::Resume);
+            }
+            if !self.settings
+                && self.search.active()
+                && (348..388).contains(&x)
+                && (78..116).contains(&y)
+            {
+                return Some(Target::ClearSearch);
             }
             match target(
                 x,
@@ -2558,7 +2243,8 @@ mod win {
                 self.list_len(),
                 self.revision,
             )? {
-                Target::Entry(i, rev) => Some(self.live.at(i, rev)),
+                Target::Entry(i, _) => self.at(i),
+                Target::ClearHistory(_) if self.items.is_empty() || self.modal => None,
                 other => Some(other),
             }
         }
@@ -2615,7 +2301,17 @@ mod win {
     }
     impl App {
         fn list_len(&self) -> usize {
-            self.live.count(self.items.len())
+            self.search.len(&self.live, self.items.len())
+        }
+        fn at(&self, i: usize) -> Option<Target> {
+            self.search
+                .at(&self.live, self.items.len(), i, self.revision)
+        }
+        fn clear_search(&mut self) {
+            self.search.reset();
+            self.field.editing = false;
+            self.pressed = None;
+            self.select(0);
         }
         fn clear_live(&mut self) {
             self.live.reset();
@@ -2733,18 +2429,11 @@ mod win {
         let mut rgba = [0u32; 1024];
         for y in 0..32usize {
             for x in 0..32usize {
-                let frame = (4..28).contains(&x) && (4..31).contains(&y);
-                let clip = (10..22).contains(&x) && (1..8).contains(&y);
-                if !(frame || clip) {
-                    continue;
+                let color = icon::pixel(x, y, p.icon, p.icon_ink);
+                if color != 0 {
+                    alpha[(31 - y) * 4 + x / 8] &= !(0x80u8 >> (x % 8));
+                    rgba[(31 - y) * 32 + x] = color;
                 }
-                let line = (9..23).contains(&x) && matches!(y,12..=14|18..=20|24..=25);
-                alpha[(31 - y) * 4 + x / 8] &= !(0x80u8 >> (x % 8));
-                rgba[(31 - y) * 32 + x] = if line || clip {
-                    0xff000000 | p.icon_ink
-                } else {
-                    0xff000000 | p.icon
-                };
             }
         }
         CreateIcon(
@@ -2862,7 +2551,7 @@ mod win {
             }
             (fg, mark)
         }
-        unsafe fn draw(&self, a: &App) {
+        unsafe fn draw(&self, a: &App, focused: bool) {
             let p = a.colors;
             self.fill(0, 0, WIDTH, HEIGHT, p.edge);
             self.fill(1, 1, WIDTH - 2, HEIGHT - 2, p.bg);
@@ -2897,32 +2586,35 @@ mod win {
                     "Paused"
                 } else {
                     match a.storage {
-                        Storage::Primary => "Saved locally",
+                        Storage::Primary => "Encrypted locally",
                         Storage::Recovery => "Recovery history",
                         Storage::Memory => "Session text only",
                     }
                 };
-                format!("{info}   ·   {} / {MAX_ITEMS}", a.items.len())
+                if a.search.active() {
+                    format!("{} of {} saved", a.list_len(), a.items.len())
+                } else {
+                    format!("{info}   ·   {}", a.items.len())
+                }
             };
-            self.label(21, 44, 226, 26, &hint, 14, 400, p.muted);
-            let (x, sz) = if a.shortcut.is_some() {
-                (306, 75)
-            } else {
-                (252, 129)
-            };
-            self.rounded(x, 45, sz, 25, 6, p.pick);
-            self.label(
-                x + 10,
-                44,
-                sz - 12,
-                26,
-                a.shortcut_text(),
-                14,
-                600,
-                p.pick_accent,
-            );
+            self.label(21, 48, 232, 26, &hint, 14, 400, p.muted);
+            if !a.settings {
+                let (x, y, w, h) = CLEAR_BUTTON;
+                let enabled = !a.items.is_empty();
+                let highlight =
+                    enabled && (p.high || matches!(a.pressed, Some(Target::ClearHistory(_))));
+                self.rounded(x, y, w, h, 6, if highlight { p.pick } else { p.edge });
+                let ink = if !enabled {
+                    p.muted
+                } else if highlight {
+                    p.pick_ink
+                } else {
+                    p.ink
+                };
+                self.label(x + 16, y, w - 18, h, "Clear history", 14, 600, ink);
+            }
             if a.settings {
-                let list = [
+                let list: [(&str, &str); SETTINGS] = [
                     (
                         if a.paused {
                             "Resume capture"
@@ -2943,7 +2635,6 @@ mod win {
                     ),
                     ("Start at sign-in", a.startup.label()),
                     ("Windows clipboard settings", "Open"),
-                    ("Clear history…", ""),
                     ("Quit Private Clipboard", ""),
                 ];
                 for (i, (name, value)) in list.iter().enumerate() {
@@ -2953,9 +2644,44 @@ mod win {
                     self.label(326, y, 57, 56, value, 14, 600, mark);
                 }
             } else {
+                self.rounded(
+                    14,
+                    78,
+                    WIDTH - 28,
+                    38,
+                    8,
+                    if focused { p.ink } else { p.edge },
+                );
+                let inset = if focused { 2 } else { 1 };
+                self.rounded(
+                    14 + inset,
+                    78 + inset,
+                    WIDTH - 28 - 2 * inset,
+                    38 - 2 * inset,
+                    8 - inset,
+                    p.card,
+                );
+                if a.search.active() {
+                    self.label(360, 78, 26, 38, "×", 20, 500, p.ink);
+                }
                 if a.list_len() == 0 {
-                    self.label(30, 172, 340, 32, "No history yet", 19, 600, p.ink);
-                    let hint = if a.paused {
+                    self.label(
+                        30,
+                        172,
+                        340,
+                        32,
+                        if a.search.active() {
+                            "No matching text"
+                        } else {
+                            "No history yet"
+                        },
+                        19,
+                        600,
+                        p.ink,
+                    );
+                    let hint = if a.search.active() {
+                        "Try another keyword or press Esc."
+                    } else if a.paused {
                         "Choose Resume capture above."
                     } else {
                         "Copy text or an image to see it here."
@@ -2970,30 +2696,49 @@ mod win {
                     }
                     let picked = i == a.selected;
                     let (fg, mark) = self.card(y, CARD, picked, p);
-                    if i == 0
+                    if !a.search.active()
+                        && i == 0
                         && let Some(current) = &a.live.row
                     {
                         self.label(25, y, 32, CARD, "Now", 13, 600, mark);
                         self.text_preview(y, &display_text(&current.text), fg);
                         continue;
                     }
-                    let number = i - usize::from(a.live.row.is_some());
+                    let Some(Target::Entry(number, _)) = a.at(i) else {
+                        continue;
+                    };
                     let item = &a.items[number];
                     self.label(
                         26,
                         y,
                         28,
                         CARD,
-                        &format!("{:02}", number + 1),
+                        &if number < 999 {
+                            format!("{:02}", number + 1)
+                        } else {
+                            "•".into()
+                        },
                         13,
                         600,
                         mark,
                     );
                     match item {
-                        Entry::Text(s) => self.text_preview(y, &display_text(s), fg),
+                        Entry::Text(s) => self.text_preview(y, &a.search.preview(s), fg),
                         Entry::Image(pic) => {
                             let bg = if picked { p.pick } else { p.card };
-                            self.thumbnail(y, pic, bg);
+                            let mut thumbs = a.thumbs.borrow_mut();
+                            if thumbs.len() >= 16 && !thumbs.contains_key(&pic.id) {
+                                thumbs.clear();
+                            }
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                thumbs.entry(pic.id)
+                                && let Ok(img) = pic.thumbnail(&a.path)
+                            {
+                                slot.insert(img);
+                            }
+                            if let Some(thumb) = thumbs.get(&pic.id) {
+                                self.thumbnail(y, pic, thumb, bg);
+                            }
                             self.label(225, y + 13, 149, 30, "Image", 16, 600, fg);
                             let dims = format!("{} × {}", pic.w, pic.h);
                             self.label(225, y + 44, 149, 24, &dims, 14, 400, mark);
@@ -3006,8 +2751,12 @@ mod win {
                     self.rounded(WIDTH - 9, FIRST + top as i32, 3, length as i32, 1, p.muted);
                 }
             }
-            self.fill(16, 462, WIDTH - 32, 1, p.edge);
-            let hint = if a.live.pending.is_some() {
+            self.fill(16, HEIGHT - 48, WIDTH - 32, 1, p.edge);
+            let hint = if a.search.active() {
+                "Enter to copy    ·    Esc to clear search"
+            } else if a.field.editing && !a.settings {
+                "Ctrl + V to paste into search"
+            } else if a.live.pending.is_some() {
                 "Checking current clipboard…"
             } else if a.live.row.is_some() && a.selected == 0 {
                 "Click or Enter to save this text to history"
@@ -3019,9 +2768,9 @@ mod win {
                 "Click or Enter to copy   ·   Ctrl + V to add text"
             };
             if a.problem.is_empty() {
-                self.label(21, 468, 365, 34, hint, 14, 400, p.muted);
+                self.label(21, HEIGHT - 42, 365, 34, hint, 14, 400, p.muted);
             } else {
-                self.label(21, 468, 365, 34, &a.problem, 13, 600, p.accent);
+                self.label(21, HEIGHT - 42, 365, 34, &a.problem, 13, 600, p.accent);
             }
         }
     }
@@ -3070,8 +2819,7 @@ mod win {
         fn SetBrushOrgEx(dc: H, x: i32, y: i32, old: *mut Point) -> i32;
     }
     impl Canvas {
-        unsafe fn thumbnail(&self, y: i32, pic: &Picture, bg: u32) {
-            let thumb = &pic.thumb;
+        unsafe fn thumbnail(&self, y: i32, pic: &Picture, thumb: &RgbaImage, bg: u32) {
             let (w, h) = fit(pic.w, pic.h, 156, 74);
             let (x, y) = (56 + (156 - w as i32) / 2, y + (CARD - h as i32) / 2);
             let area = self.rect(x, y, w as i32, h as i32);
@@ -3233,12 +2981,14 @@ mod win {
             with_app(|a| {
                 let w = scale(WIDTH, a.dpi);
                 let height = scale(HEIGHT, a.dpi);
+                let focused =
+                    !a.settings && !a.modal && GetFocus() == a.field.hwnd && list_focused(h);
                 let dc = CreateCompatibleDC(dest);
                 let bitmap = CreateCompatibleBitmap(dest, w, height);
                 if dc != 0 && bitmap != 0 {
                     let old = SelectObject(dc, bitmap);
                     SetBkMode(dc, 1);
-                    Canvas { dc, dpi: a.dpi }.draw(a);
+                    Canvas { dc, dpi: a.dpi }.draw(a, focused);
                     BitBlt(dest, 0, 0, w, height, dc, 0, 0, 0x00cc0020);
                     SelectObject(dc, old);
                 } else {
@@ -3247,7 +2997,7 @@ mod win {
                         dc: dest,
                         dpi: a.dpi,
                     }
-                    .draw(a);
+                    .draw(a, focused);
                 }
                 if bitmap != 0 {
                     DeleteObject(bitmap);
@@ -3260,6 +3010,7 @@ mod win {
         EndPaint(h, &p);
     }
     unsafe fn redraw(h: H) {
+        sync_field(h);
         InvalidateRect(h, null(), 0);
     }
     unsafe fn place(h: H) {
@@ -3288,6 +3039,7 @@ mod win {
         let (aw, ah) = (work.r - work.l, work.b - work.t);
         dpi = dpi.min(aw * 96 / WIDTH).min(ah * 96 / HEIGHT).max(48);
         with_app(|a| a.dpi = dpi);
+        layout_field(dpi);
         let w = scale(WIDTH, dpi);
         let ht = scale(HEIGHT, dpi);
         let x = (work.r - w - scale(12, dpi)).max(work.l);
@@ -3306,6 +3058,7 @@ mod win {
             if fg != 0 && fg != h {
                 a.previous = fg;
             }
+            a.clear_search();
             a.clear_live();
             a.settings = settings;
             a.option = 0;
@@ -3326,10 +3079,15 @@ mod win {
     unsafe fn hide(h: H, back: bool) {
         KillTimer(h, 6);
         let target = with_app(|a| {
+            a.clear_search();
             a.clear_live();
             a.previous
         })
         .unwrap_or_default();
+        sync_field_text();
+        if let Some(edit) = with_app(|a| a.field.hwnd) {
+            SendMessageW(edit, 0xcd, 0, 0);
+        } // EM_EMPTYUNDOBUFFER
         ShowWindow(h, 0);
         redraw(h);
         if back && target != 0 && target != h && IsWindowVisible(target) != 0 {
@@ -3340,6 +3098,7 @@ mod win {
         KillTimer(h, 6);
         let startup = sign_in();
         with_app(|a| {
+            a.clear_search();
             a.clear_live();
             a.settings = settings;
             a.option = 0;
@@ -3398,25 +3157,6 @@ mod win {
                 }
             }
             4 => {
-                let revision = with_app(|a| {
-                    a.modal = true;
-                    a.revision
-                });
-                let result=MessageBoxW(h,wide("Delete all saved text, images and thumbnails? This leaves the current Windows clipboard unchanged.").as_ptr(),
-                 wide(NAME).as_ptr(),0x124);
-                with_app(|a| {
-                    a.modal = false;
-                    if result == 6 {
-                        if Some(a.revision) == revision {
-                            a.submit(Work::Clear(a.revision));
-                        } else {
-                            a.problem = "New item arrived. Confirm again to clear.".into();
-                        }
-                    }
-                });
-                SetForegroundWindow(h);
-            }
-            5 => {
                 DestroyWindow(h);
                 return;
             }
@@ -3424,8 +3164,39 @@ mod win {
         }
         redraw(h);
     }
+    unsafe fn confirm_clear(h: H, revision: u64) {
+        if with_app(|a| {
+            if a.modal || a.settings || a.items.is_empty() || a.revision != revision {
+                return false;
+            }
+            a.modal = true;
+            true
+        }) != Some(true)
+        {
+            return;
+        }
+        // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 (No).
+        let answer = MessageBoxW(h,wide("Clear all saved text and images, including items hidden by search?\n\nThis cannot be undone. Your current Windows clipboard will stay unchanged.").as_ptr(),wide(NAME).as_ptr(),0x124);
+        with_app(|a| {
+            a.modal = false;
+            if answer == 6 {
+                if a.revision == revision {
+                    a.submit(Work::Clear(revision));
+                } else {
+                    a.problem = "New item arrived. Confirm again to clear.".into();
+                }
+            }
+        });
+        SetForegroundWindow(h);
+        redraw(h);
+    }
     unsafe fn activate(h: H, t: Target) {
         match t {
+            Target::ClearHistory(revision) => confirm_clear(h, revision),
+            Target::ClearSearch => {
+                with_app(|a| a.clear_search());
+                redraw(h);
+            }
             Target::Close => hide(h, true),
             Target::Resume => {
                 if with_app(|a| a.paused && !a.settings) == Some(true) {
@@ -3483,6 +3254,10 @@ mod win {
             redraw(h);
             return;
         }
+        if key == 27 && with_app(|a| !a.settings && a.search.active()) == Some(true) {
+            activate(h, Target::ClearSearch);
+            return;
+        }
         if key == 27 {
             if with_app(|a| a.settings) == Some(true) {
                 set_screen(h, false);
@@ -3499,16 +3274,18 @@ mod win {
                 activate(h, Target::More);
                 return;
             }
-            if with_app(|a| a.live.pending.is_some()) == Some(true) {
+            if with_app(|a| !a.search.active() && a.live.pending.is_some()) == Some(true) {
                 return;
             }
             if let Some(t) = with_app(|a| {
                 if a.settings {
-                    Target::Option(a.option)
+                    Some(Target::Option(a.option))
                 } else {
-                    a.live.at(a.selected, a.revision)
+                    a.at(a.selected)
                 }
-            }) {
+            })
+            .flatten()
+            {
                 activate(h, t);
             }
             return;
@@ -3693,6 +3470,33 @@ mod win {
                 PostQuitMessage(0);
             }
             0x0010 => hide(h, false),
+            0x0007 => {
+                PostMessageW(h, FOCUS_FIELD, 0, 0);
+            }
+            FOCUS_FIELD => redraw(h),
+            0x0111 if (w & 0xffff) == FIELD_ID && (w >> 16) == 0x300 => changed(h, l),
+            0x0133 => {
+                // WM_CTLCOLOREDIT
+                if let Some(p) = with_app(|a| a.colors) {
+                    SetTextColor(w as H, rgb(p.ink));
+                    SetBkColor(w as H, rgb(p.card));
+                    SetDCBrushColor(w as H, rgb(p.card));
+                    return GetStockObject(18);
+                }
+                return DefWindowProcW(h, m, w, l);
+            }
+            0x0020 if l & 0xffff == 1 => {
+                // WM_SETCURSOR, HTCLIENT
+                let mut pt = Point::default();
+                if GetCursorPos(&mut pt) != 0
+                    && ScreenToClient(h, &mut pt) != 0
+                    && with_app(|a| a.over_search(pt.x, pt.y)) == Some(true)
+                {
+                    SetCursor(LoadCursorW(0, 32513usize as *const u16));
+                    return 1;
+                }
+                return DefWindowProcW(h, m, w, l);
+            }
             0x0006 if w & 0xffff == 0 => {
                 PostMessageW(h, BLUR, 0, 0);
             }
@@ -3720,25 +3524,46 @@ mod win {
             0x000f => paint(h),
             0x0014 => return 1,
             0x0100 => navigate(h, w, l),
+            0x0102 if list_focused(h) => {
+                if let Some(edit) = with_app(|a| a.field.hwnd)
+                    && GetFocus() == edit
+                {
+                    SendMessageW(edit, m, w, l);
+                }
+            }
             0x0201 => {
+                if with_app(|a| a.over_search(l as i16 as i32, (l >> 16) as i16 as i32))
+                    == Some(true)
+                {
+                    if let Some(edit) = with_app(|a| {
+                        a.field.editing = true;
+                        a.field.hwnd
+                    }) {
+                        SetFocus(edit);
+                    }
+                    redraw(h);
+                }
                 let hit = with_app(|a| {
                     a.pressed = a.hit(l);
                     a.pressed.is_some()
                 });
                 if hit == Some(true) {
                     SetCapture(h);
+                    InvalidateRect(h, null(), 0);
                 }
             }
             0x0202 => {
                 let action =
                     with_app(|a| a.pressed.take().filter(|t| Some(*t) == a.hit(l))).flatten();
                 ReleaseCapture();
+                InvalidateRect(h, null(), 0);
                 if let Some(t) = action {
                     activate(h, t);
                 }
             }
             0x0215 | 0x001f => {
                 with_app(|a| a.pressed = None);
+                InvalidateRect(h, null(), 0);
             }
             0x020a => {
                 let delta = (w >> 16) as i16;
@@ -3860,7 +3685,7 @@ mod win {
         let _gate = MutexGuard(gate);
         if exists {
             let other = FindWindowW(class_name.as_ptr(), null());
-            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 9 {
+            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 15 {
                 PostMessageW(other, REOPEN, 0, 0);
             } else {
                 return Err("Another version is running. Right-click its tray icon, choose Quit Private Clipboard, then start this version again.".into());
@@ -3870,26 +3695,43 @@ mod win {
 
         let instance = GetModuleHandleW(null());
 
+        // Load both system sizes from the same group that File Explorer sees.
+        // LR_SHARED gives Windows ownership. The color-adaptive tray icon is separate.
+        const APP_ICON: *const u16 = 101usize as *const u16;
+        const IMAGE_ICON: u32 = 1;
+        const LR_SHARED: u32 = 0x8000;
+        let load_icon = |cx, cy| {
+            LoadImageW(
+                instance,
+                APP_ICON,
+                IMAGE_ICON,
+                GetSystemMetrics(cx),
+                GetSystemMetrics(cy),
+                LR_SHARED,
+            )
+        };
         let class = Class {
+            size: size_of::<Class>() as u32,
             style: 0,
             proc: window,
             cls_extra: 0,
             wnd_extra: 0,
             instance,
-            icon: 0,
+            icon: load_icon(11, 12),       // SM_CXICON, SM_CYICON
+            small_icon: load_icon(49, 50), // SM_CXSMICON, SM_CYSMICON
             cursor: LoadCursorW(0, 32512usize as *const u16),
             background: 0,
             menu: null(),
             name: class_name.as_ptr(),
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassExW(&class) == 0 {
             return Err("Could not register the window.".into());
         }
         let h = CreateWindowExW(
             0x80,
             class_name.as_ptr(),
             wide(NAME).as_ptr(),
-            0x80000000,
+            0x82000000, // WS_POPUP | WS_CLIPCHILDREN
             0,
             0,
             WIDTH,
@@ -3903,12 +3745,13 @@ mod win {
             return Err("Could not open the history window.".into());
         }
         let mut app = App::load(h)?;
+        app.field.hwnd = create_field(h, instance)?;
         let icon = clipboard_icon(instance, app.colors);
         if icon == 0 {
             return Err("Could not create the tray icon.".into());
         }
         app.icon = icon;
-        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 9);
+        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 15);
         frame(h, app.colors);
         if AddClipboardFormatListener(h) == 0 {
             return Err("Could not listen for clipboard changes.".into());
@@ -3946,6 +3789,9 @@ mod win {
         };
         if let Some(app) = STATE.with(|s| s.borrow_mut().take()) {
             DestroyIcon(app.icon);
+            if app.field.font != 0 {
+                DeleteObject(app.field.font);
+            }
         }
         result
     }
@@ -3965,16 +3811,16 @@ mod win {
 mod tests {
     use super::*;
     #[test]
-    fn only_latest_thirty_unique() {
+    fn all_unique_entries_survive() {
         let mut entries = vec![];
         for n in 0..105 {
             add_item(&mut entries, n.to_string().into());
         }
         add_item(&mut entries, "82".into());
-        assert_eq!(entries.len(), 30);
+        assert_eq!(entries.len(), 105);
         assert_eq!(entries[0], "82");
         assert_eq!(entries[1], "104");
-        assert_eq!(entries[29], "75");
+        assert_eq!(entries[104], "0");
     }
     #[test]
     fn preview_does_not_change_text() {
@@ -4050,11 +3896,32 @@ mod tests {
         }
     }
     #[test]
-    fn honest_shortcut_indicator() {
-        assert_eq!(shortcut_label(true, false), "Win + V");
-        assert_eq!(shortcut_label(true, true), "Win + V");
-        assert_eq!(shortcut_label(false, true), "Ctrl + Alt + V");
-        assert_eq!(shortcut_label(false, false), "Tray only");
+    fn clear_button_is_dashboard_only_even_with_no_matching_rows() {
+        for (x, y) in [(262, 48), (381, 73), (326, 60), (371, 49)] {
+            assert_eq!(
+                target(x, y, false, 0, 0, 42),
+                Some(Target::ClearHistory(42))
+            );
+            assert_eq!(target(x, y, true, 0, 3, 42), None);
+        }
+        for (x, y) in [(261, 56), (382, 55), (364, 47), (364, 74), (365, 90)] {
+            assert_eq!(target(x, y, false, 0, 3, 42), None);
+        }
+    }
+    #[test]
+    fn new_copy_invalidates_clear_button_press_at_common_dpis() {
+        for dpi in [96, 120, 144, 168, 192, 216, 240, 288, 384] {
+            let mouse = |n| scale(n, dpi) * 96 / dpi;
+            let hit = |revision| target(mouse(320), mouse(60), false, 0, 3, revision);
+            assert_eq!(hit(10), Some(Target::ClearHistory(10)));
+            assert_ne!(hit(10), hit(11));
+        }
+    }
+    #[test]
+    fn settings_ends_at_fifth_row() {
+        assert_eq!(option_at(50, FIRST + 4 * OPTION_STEP + 26), Some(4));
+        assert_eq!(option_at(50, FIRST + 5 * OPTION_STEP + 26), None);
+        assert_eq!(navigate_index(0x23, 0, SETTINGS), 4);
     }
     #[test]
     fn custom_mode_keeps_taskbar_separate() {
@@ -4062,6 +3929,8 @@ mod tests {
         let b = palette(false, 0x0078d4, false);
         let c = palette(true, 0x0078d4, false);
         assert_eq!(a.bg, b.bg);
+        assert_eq!((a.icon, a.icon_ink), (0, 0xffffff));
+        assert_eq!((b.icon, b.icon_ink), (0xffffff, 0));
         assert_ne!(a.icon, b.icon);
         assert_eq!(b.icon, c.icon);
         assert_ne!(b.bg, c.bg);
@@ -4077,6 +3946,7 @@ mod tests {
         );
         assert_eq!(p.card, p.bg);
         assert_eq!(p.pick_accent, p.pick_ink);
+        assert_eq!((p.icon, p.icon_ink), (0xffffff, 0));
         assert!(p.high);
     }
     #[test]
@@ -4150,7 +4020,7 @@ mod tests {
                 Some(Target::More)
             );
         }
-        assert_eq!(option_at(50, 462), None);
+        assert_eq!(option_at(50, FIRST + 380), None);
     }
     #[test]
     fn navigation_never_scrolls_past_last_entry() {
@@ -4290,8 +4160,8 @@ mod image_tests {
         assert_eq!(reopened.items[1], "before upgrade");
         let p = first_pic(&reopened);
         assert_eq!((p.w, p.h), (720, 405));
-        assert_eq!(p.thumb.dimensions(), (263, 148));
-        assert_eq!(p.thumb, make_thumb(&src));
+        assert_eq!(p.thumbnail(&tmp.path()).unwrap().dimensions(), (263, 148));
+        assert_eq!(p.thumbnail(&tmp.path()).unwrap(), make_thumb(&src));
         let (png, dib) = restore_picture(&tmp.path(), p).unwrap();
         assert_eq!(decode_dib(&dib).unwrap(), src);
         assert_eq!(decode_blob(&png, MAX_PIXELS).unwrap(), src);
@@ -4301,16 +4171,13 @@ mod image_tests {
         let tmp = TestDir::fresh();
         let mut a = Archive::open(tmp.path()).unwrap();
         a.capture(snap(&pattern(42, 37))).unwrap();
-        let pic = first_pic(&a);
-        let (full, thumb) = (
-            img_path(&a.path, pic.key, false),
-            img_path(&a.path, pic.key, true),
-        );
-        assert!(full.exists() && thumb.exists());
+        let pic = first_pic(&a).clone();
+        assert!(!img_dir(&a.path).exists());
+        fs::create_dir(img_dir(&a.path)).unwrap();
         let unrelated = img_dir(&a.path).join("holiday.png");
         fs::write(&unrelated, b"leave alone").unwrap();
         a.clear(a.revision).unwrap();
-        assert!(!full.exists() && !thumb.exists());
+        assert!(pic.bytes(&a.path, false).is_err() && pic.bytes(&a.path, true).is_err());
         assert_eq!(fs::read(unrelated).unwrap(), b"leave alone");
         assert!(load_history(&tmp.path()).unwrap().is_empty());
     }
@@ -4325,33 +4192,35 @@ mod image_tests {
         a.capture(Snapshot::Dib(encode_dibv5(&src))).unwrap();
         assert_eq!(first_pic(&a).key, id);
         assert_eq!(a.items.len(), 2);
-        assert_eq!(fs::read_dir(img_dir(&a.path)).unwrap().count(), 2);
+        assert!(!img_dir(&a.path).exists());
         assert_eq!(a.items[1], "text");
     }
     #[test]
-    fn eviction_removes_image_and_thumbnail() {
+    fn old_images_and_thumbnails_survive_new_entries() {
         let tmp = TestDir::fresh();
         let mut a = Archive::open(tmp.path()).unwrap();
-        a.capture(snap(&pattern(10, 10))).unwrap();
-        let mut next = a.items.clone();
-        for i in 0..MAX_ITEMS {
-            add_item(&mut next, i.to_string().into());
+        for i in 1..=42 {
+            a.capture(snap(&pattern(i, 10))).unwrap();
         }
-        a.commit(next).unwrap();
-        assert_eq!(a.items.len(), MAX_ITEMS);
-        assert_eq!(fs::read_dir(img_dir(&a.path)).unwrap().count(), 0);
+        for i in 0..80 {
+            a.capture(Snapshot::Text(i.to_string())).unwrap();
+        }
+        let reopened = Archive::open(tmp.path()).unwrap();
+        assert_eq!(reopened.items.len(), 122);
+        let Entry::Image(oldest) = reopened.items.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            oldest.thumbnail(&tmp.path()).unwrap(),
+            make_thumb(&pattern(1, 10))
+        );
+        assert_eq!(
+            decode_blob(&oldest.bytes(&tmp.path(), false).unwrap(), MAX_PIXELS).unwrap(),
+            pattern(1, 10)
+        );
     }
     #[test]
-    fn purge_cannot_remove_arbitrary_paths() {
-        for name in [
-            "../../a.png",
-            "clip-123.png",
-            "myclip-0000000000000000.png",
-            "clip-0000000000000000.png.bak",
-            "clip-0000000000000000.png/../file",
-        ] {
-            assert!(managed_key(name).is_none());
-        }
+    fn reject_image_path_traversal() {
         let tmp = TestDir::fresh();
         fs::write(
             tmp.path(),
@@ -4367,28 +4236,31 @@ mod image_tests {
         a.capture(Snapshot::Text("saved".into())).unwrap();
         let src = pattern(55, 301);
         a.capture(snap(&src)).unwrap();
-        let id = first_pic(&a).key;
-        let small = img_path(&a.path, id, true);
-        fs::remove_file(&small).unwrap();
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        db.execute("UPDATE images SET thumb=zeroblob(42)", [])
+            .unwrap();
         let reopened = Archive::open(tmp.path()).unwrap();
-        assert!(small.exists());
-        assert_eq!(first_pic(&reopened).thumb, make_thumb(&src));
-        fs::remove_file(img_path(&a.path, id, false)).unwrap();
+        assert_eq!(
+            first_pic(&reopened).thumbnail(&tmp.path()).unwrap(),
+            make_thumb(&src)
+        );
+        db.execute("UPDATE images SET png=zeroblob(42)", [])
+            .unwrap();
         assert!(restore_picture(&tmp.path(), first_pic(&reopened)).is_err());
         let mut recovered = Archive::open(tmp.path()).unwrap();
-        assert_eq!(recovered.items, ["saved"]);
+        assert_eq!(recovered.items[1], "saved");
         recovered.clear(0).unwrap();
-        assert!(!small.exists());
+        assert!(load_history(&tmp.path()).unwrap().is_empty());
     }
     #[test]
     fn failed_index_write_keeps_previous_history_and_rolls_back_image() {
         let tmp = TestDir::fresh();
         let mut a = Archive::open(tmp.path()).unwrap();
         a.capture(Snapshot::Text("first".into())).unwrap();
-        fs::create_dir(tmp.path().with_extension("tray.tmp")).unwrap();
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        db.execute_batch("CREATE TRIGGER disk_full BEFORE INSERT ON images BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
         assert!(a.capture(snap(&pattern(60, 30))).is_err());
         assert_eq!(load_history(&a.path).unwrap(), ["first"]);
-        assert_eq!(fs::read_dir(img_dir(&a.path)).unwrap().count(), 0);
         assert_eq!(a.items, ["first"]);
     }
     #[test]
@@ -4445,21 +4317,23 @@ mod image_tests {
         assert_eq!(decode_dib(&b).unwrap().as_raw(), &[30, 20, 10, 255]);
     }
     #[test]
-    fn image_budget_preserves_text() {
-        let entry = |key, size| {
-            Entry::Image(Arc::new(Picture {
-                key,
-                w: 1,
-                h: 1,
-                size,
-                thumb: pattern(1, 1),
-            }))
-        };
-        let mut items = vec![entry(12, 15), "hello".into(), entry(99, 10), "old".into()];
-        trim(&mut items, 20);
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].key(), Some(12));
-        assert_eq!(items[2], "old");
+    fn clipboard_text_full_png_and_thumbnail_are_ciphertext() {
+        let tmp = TestDir::fresh();
+        let mut a = Archive::open(tmp.path()).unwrap();
+        let sample = "Unique synthetic needle 234510 for disk test";
+        a.capture(Snapshot::Text(sample.into())).unwrap();
+        let src = pattern(432, 123);
+        a.capture(snap(&src)).unwrap();
+        let bytes = fs::read(tmp.path()).unwrap();
+        let png = encode_png(&src).unwrap();
+        let thumb = encode_png(&make_thumb(&src)).unwrap();
+        for sensitive in [sample.as_bytes(), &png, &thumb, b"\x89PNG\r\n\x1a\n"] {
+            assert!(!bytes.windows(sensitive.len()).any(|b| b == sensitive));
+        }
+        let pic = first_pic(&a);
+        assert_eq!(pic.bytes(&a.path, false).unwrap(), png);
+        assert_eq!(pic.bytes(&a.path, true).unwrap(), thumb);
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
     }
     #[test]
     fn bad_images_do_not_replace_history() {
@@ -4529,6 +4403,31 @@ mod image_tests {
         }
     }
     #[test]
+    #[ignore = "writes 260+ MiB, run using cargo test --release -- --include-ignored"]
+    fn images_survive_the_previous_256_mib_budget() {
+        use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+        let tmp = TestDir::fresh();
+        let mut a = Archive::open(tmp.path()).unwrap();
+        let mut src = RgbaImage::new(1536, 1536);
+        OsRng.fill_bytes(src.as_mut());
+        let oldest = src.clone();
+        for i in 0..31 {
+            src.as_mut()[0] = i;
+            a.capture(Snapshot::Dib(encode_dibv5(&src))).unwrap();
+        }
+        drop(a);
+        assert!(tmp.path().metadata().unwrap().len() > 256 * 1024 * 1024);
+        let reopened = Archive::open(tmp.path()).unwrap();
+        assert_eq!(reopened.items.len(), 31);
+        let Entry::Image(old) = &reopened.items[30] else {
+            panic!()
+        };
+        let (png, _) = restore_picture(&tmp.path(), old).unwrap();
+        let mut expected = oldest;
+        expected.as_mut()[0] = 0;
+        assert_eq!(decode_blob(&png, MAX_PIXELS).unwrap(), expected);
+    }
+    #[test]
     fn desktop_screenshot_1440p_full_size_after_reload() {
         let tmp = TestDir::fresh();
         let src = RgbaImage::from_fn(2560, 1440, |x, y| {
@@ -4549,7 +4448,7 @@ mod image_tests {
         drop(archive);
         let reopened = Archive::open(tmp.path()).unwrap();
         let pic = first_pic(&reopened);
-        assert_eq!(pic.thumb.dimensions(), (263, 148));
+        assert_eq!(pic.thumbnail(&tmp.path()).unwrap().dimensions(), (263, 148));
         let (png, dib) = restore_picture(&tmp.path(), pic).unwrap();
         assert_eq!(decode_dib(&dib).unwrap(), src);
         assert_eq!(decode_blob(&png, MAX_PIXELS).unwrap(), src);
@@ -4666,16 +4565,16 @@ mod history_tests {
         assert_eq!(fs::read(t.file()).unwrap(), b"bad data");
     }
     #[test]
-    fn ordinary_order_and_capacity_apply_to_everything() {
+    fn duplicates_move_to_front_without_dropping_older_entries() {
         let mut list = vec!["synthetic!&".into()];
-        for n in 0..MAX_ITEMS {
-            add_item(&mut list, format!("ordinary {n}").into());
+        for i in 0..300 {
+            add_item(&mut list, format!("ordinary {i}").into());
         }
-        assert_eq!(list.len(), MAX_ITEMS);
-        assert!(!list.contains(&Entry::from("synthetic!&")));
-        merge_history(&mut list, vec!["synthetic!&".into()]);
-        assert_eq!(list.len(), MAX_ITEMS);
-        assert_eq!(list[0], "ordinary 29");
+        assert_eq!(list.len(), 301);
+        add_item(&mut list, "synthetic!&".into());
+        assert_eq!(list.len(), 301);
+        assert_eq!(list[0], "synthetic!&");
+        assert_eq!(list[300], "ordinary 0");
     }
     #[test]
     fn wrapping_does_not_bisect_surrogates() {
@@ -4801,7 +4700,7 @@ mod current_tests {
     #[test]
     fn mouse_and_keyboard_match_for_every_row_with_live_text() {
         let live = ready("sample");
-        let n = live.count(MAX_ITEMS);
+        let n = live.count(500);
         for index in 0..n {
             let (selected, first) = selected_range(index, 0, n);
             let y = FIRST + (selected - first) as i32 * STEP + 20;
@@ -4847,13 +4746,29 @@ mod limits_tests {
             write_index(&self.path(), &protected.0).unwrap();
         }
         fn disk(&self) -> Vec<Value> {
+            if vault::encrypted(&self.path()).unwrap() {
+                return vault::Vault::load(&self.path())
+                    .unwrap()
+                    .1
+                    .iter()
+                    .map(archive::as_value)
+                    .collect();
+            }
             let bytes = fs::read(self.path()).unwrap();
             let mut payload = bytes.strip_prefix(INDEX_HEADER).unwrap().to_vec();
             serde_json::from_slice(&open_index(&mut payload).unwrap().0).unwrap()
         }
         fn image(&self, color: u8) -> (u64, Value) {
             let img = RgbaImage::from_pixel(8, 9, image::Rgba([color, 35, 42, 255]));
-            let key = write_picture(&self.path(), img).unwrap().key().unwrap();
+            let png = encode_png(&img).unwrap();
+            let key = fingerprint(&png);
+            fs::create_dir_all(img_dir(&self.path())).unwrap();
+            fs::write(img_path(&self.path(), key, false), png).unwrap();
+            fs::write(
+                img_path(&self.path(), key, true),
+                encode_png(&make_thumb(&img)).unwrap(),
+            )
+            .unwrap();
             (key, json!({"image":key,"width":8,"height":9}))
         }
     }
@@ -4861,6 +4776,86 @@ mod limits_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn thousands_of_copies_survive_restart_and_search_with_no_expiration() {
+        let t = Temp::new();
+        let mut a = Archive::open(t.path()).unwrap();
+        a.capture(Snapshot::Text("Unique 🥝 keyword from winter".into()))
+            .unwrap();
+        for i in 0..4096 {
+            a.capture(Snapshot::Text(format!("Sample {i}"))).unwrap();
+        }
+        drop(a);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400 * 200);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(t.path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut a = Archive::open(t.path()).unwrap();
+        assert_eq!(a.items.len(), 4097);
+        let live = LiveView::default();
+        let mut query = search::Search::default();
+        query.replace("KeYwOrD".into(), &a.items);
+        assert_eq!(query.len(&live, a.items.len()), 1);
+        let Some(Target::Entry(i, _)) = query.at(&live, a.items.len(), 0, 0) else {
+            panic!()
+        };
+        assert_eq!(i, 4096);
+        let Entry::Text(text) = &a.items[i] else {
+            panic!()
+        };
+        assert_eq!(
+            clipboard_text(&text_to_clipboard(text)).unwrap(),
+            "Unique 🥝 keyword from winter"
+        );
+        a.capture(Snapshot::Text(text.to_string())).unwrap();
+        drop(a);
+        let mut a = Archive::open(t.path()).unwrap();
+        assert_eq!(a.items.len(), 4097);
+        assert_eq!(a.items[0], "Unique 🥝 keyword from winter");
+        a.clear(0).unwrap();
+        assert!(Archive::open(t.path()).unwrap().items.is_empty());
+    }
+    #[test]
+    fn incorrect_account_key_or_broken_record_never_resets_original() {
+        for damage in [
+            "UPDATE meta SET key=zeroblob(55)",
+            "UPDATE clips SET data=zeroblob(55)",
+        ] {
+            let t = Temp::new();
+            let mut a = Archive::open(t.path()).unwrap();
+            a.capture(Snapshot::Text("Do not lose".into())).unwrap();
+            drop(a);
+            rusqlite::Connection::open(t.path())
+                .unwrap()
+                .execute(damage, [])
+                .unwrap();
+            let before = fs::read(t.path()).unwrap();
+            let (mut recovery, _) = load_for_launch(&t.0, open_index, |_| {});
+            assert_eq!(recovery.storage, Storage::Recovery);
+            recovery
+                .capture(Snapshot::Text("Temporary sample".into()))
+                .unwrap();
+            assert_eq!(fs::read(t.path()).unwrap(), before);
+        }
+    }
+    #[test]
+    fn incomplete_legacy_images_are_preserved_for_recovery() {
+        let t = Temp::new();
+        let (key, value) = t.image(25);
+        t.older(&[json!("Keep me"), value]);
+        let before = fs::read(t.path()).unwrap();
+        fs::write(img_path(&t.path(), key, false), b"damaged").unwrap();
+        assert!(Archive::open(t.path()).is_err());
+        assert_eq!(fs::read(t.path()).unwrap(), before);
+        assert_eq!(
+            fs::read(img_path(&t.path(), key, false)).unwrap(),
+            b"damaged"
+        );
+        assert!(img_path(&t.path(), key, true).exists());
     }
     fn rows(n: usize) -> Vec<Value> {
         (0..n).rev().map(|i| json!(format!("item {i}"))).collect()
@@ -4879,14 +4874,14 @@ mod limits_tests {
         let prior = rows(100);
         t.older(&prior);
         let (a, _) = Archive::upgrade(t.path(), open_index).unwrap();
-        assert_eq!(a.items.len(), 30);
+        assert_eq!(a.items.len(), 100);
         assert_eq!(a.items[0], "item 99");
         assert_eq!(a.items[29], "item 70");
-        assert_eq!(t.disk(), prior[..30]);
+        assert_eq!(t.disk(), prior);
         assert_eq!(Archive::open(t.path()).unwrap().items, a.items);
     }
     #[test]
-    fn overflow_prunes_old_image_and_thumbnail_only_after_save() {
+    fn all_legacy_images_migrate_before_plaintext_cleanup() {
         let t = Temp::new();
         let (keep, first) = t.image(25);
         let (gone, old) = t.image(55);
@@ -4897,10 +4892,10 @@ mod limits_tests {
         let other = img_dir(&t.path()).join("notes.txt");
         fs::write(&other, b"untouched").unwrap();
         Archive::open(t.path()).unwrap();
-        assert_eq!(t.disk(), data[..30]);
+        assert_eq!(t.disk(), data);
         for thumb in [false, true] {
             assert!(!img_path(&t.path(), gone, thumb).exists());
-            assert!(img_path(&t.path(), keep, thumb).exists());
+            assert!(!img_path(&t.path(), keep, thumb).exists());
         }
         assert_eq!(fs::read(other).unwrap(), b"untouched");
     }
@@ -4928,7 +4923,7 @@ mod limits_tests {
         assert_eq!(t.disk(), prior);
     }
     #[test]
-    fn thirty_first_copy_and_duplicate_share_one_limit() {
+    fn thirty_first_copy_retains_oldest_and_duplicate_moves() {
         let t = Temp::new();
         let mut a = Archive::open(t.path()).unwrap();
         for i in 0..30 {
@@ -4940,10 +4935,10 @@ mod limits_tests {
         assert_eq!(t.disk().len(), 30);
         a.capture(Snapshot::Text("item 30".into())).unwrap();
         let on_disk = t.disk();
-        assert_eq!(on_disk.len(), 30);
+        assert_eq!(on_disk.len(), 31);
         assert_eq!(on_disk[0], "item 30");
         assert_eq!(on_disk[1], "item 11");
-        assert!(!on_disk.contains(&json!("item 0")));
+        assert!(on_disk.contains(&json!("item 0")));
         assert_eq!(Archive::open(t.path()).unwrap().items, a.items);
     }
     #[test]
@@ -4958,7 +4953,7 @@ mod limits_tests {
         assert_eq!(t.disk(), original);
         let text = live.selection(3, 3, true).unwrap();
         a.capture(Snapshot::Text(text)).unwrap();
-        assert_eq!(t.disk().len(), 30);
+        assert_eq!(t.disk().len(), 31);
         assert_eq!(t.disk()[0], "new sample");
     }
 
@@ -4972,7 +4967,7 @@ mod limits_tests {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => return Err(e.to_string()),
             };
-            items.truncate(MAX_ITEMS);
+            items.truncate(30);
             Ok(items)
         }
 
@@ -4992,7 +4987,8 @@ mod limits_tests {
         assert_eq!(a.storage, Storage::Primary);
         assert_eq!(a.items[0], "sample");
         assert_eq!(a.items[1].key(), Some(key));
-        assert_eq!(fs::read(&file).unwrap(), raw);
+        assert!(!file.exists());
+        assert!(t.0.join("history.legacy.dpapi").exists());
         assert_eq!(t.disk(), vec![json!("sample"), pic]);
     }
     #[test]
@@ -5022,7 +5018,7 @@ mod limits_tests {
         assert!(!t.0.join("Recovery").exists());
     }
     #[test]
-    fn broken_json_supports_thirty_new_items_and_reopen_without_overwrite() {
+    fn broken_json_supports_unlimited_new_items_and_reopen_without_overwrite() {
         let t = Temp::new();
         let file = t.0.join("history.json");
         fs::write(&file, b"[truncated").unwrap();
@@ -5035,7 +5031,7 @@ mod limits_tests {
             a.capture(Snapshot::Text(format!("test {n}"))).unwrap();
         }
         let (reopened, _) = load_for_launch(&t.0, open_index, |_| {});
-        assert_eq!(reopened.items.len(), 30);
+        assert_eq!(reopened.items.len(), 33);
         assert_eq!(reopened.items[0], "test 32");
         assert_eq!(reopened.items[29], "test 3");
         assert_eq!(fs::read(&file).unwrap(), b"[truncated");
@@ -5052,7 +5048,7 @@ mod limits_tests {
         assert_eq!(a.storage, Storage::Recovery);
         assert!(a.items.is_empty());
         a.capture(Snapshot::Encoded(png.clone())).unwrap();
-        assert!(img_path(&a.path, key, false).exists());
+        assert_eq!(a.items[0].key(), Some(key));
         a.clear(a.revision).unwrap();
         assert!(!img_path(&a.path, key, false).exists());
         assert_eq!(fs::read(img_path(&t.path(), key, false)).unwrap(), png);

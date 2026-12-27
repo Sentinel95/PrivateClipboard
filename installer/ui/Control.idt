@@ -1,0 +1,189 @@
+Dialog_	Control	Type	X	Y	Width	Height	Attributes	Property	Text	Control_Next	Help
+s72	s50	s20	i2	i2	i2	i2	I4	S72	L0	S50	L50
+Control	Dialog_	Control
+FatalError	Description	Text	135	70	220	80	196611		[ProductName] Setup Wizard ended prematurely because of an error. Your system has not been modified. To install this program at a later time, run Setup Wizard again. Click the Finish button to exit the Setup Wizard.		
+FatalError	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}[ProductName] Setup Wizard ended prematurely		
+FatalError	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+FatalError	Back	PushButton	180	243	56	17	1		&Back	Finish	
+FatalError	Cancel	PushButton	304	243	56	17	1		Cancel	Bitmap	
+FatalError	Finish	PushButton	236	243	56	17	3		&Finish	Cancel	
+FatalError	BottomLine	Line	0	234	370	0	1				
+UserExit	Description	Text	135	80	220	80	196611		[ProductName] setup was interrupted. Your system has not been modified. To install this program at a later time, please run the installation again. Click the Finish button to exit the Setup Wizard.		
+UserExit	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}[ProductName] Setup Wizard was interrupted		
+UserExit	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+UserExit	Back	PushButton	180	243	56	17	1		&Back	Finish	
+UserExit	Cancel	PushButton	304	243	56	17	1		Cancel	Bitmap	
+UserExit	Finish	PushButton	236	243	56	17	3		&Finish	Cancel	
+UserExit	BottomLine	Line	0	234	370	0	1				
+ExitDialog	Description	Text	135	70	220	40	196611		Click the Finish button to exit the Setup Wizard.		
+ExitDialog	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Completed the [ProductName] Setup Wizard		
+ExitDialog	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+ExitDialog	Back	PushButton	180	243	56	17	1		&Back	OptionalCheckBox	
+ExitDialog	Cancel	PushButton	304	243	56	17	1		Cancel	Bitmap	
+ExitDialog	Finish	PushButton	236	243	56	17	3		&Finish	Cancel	
+ExitDialog	BottomLine	Line	0	234	370	0	1				
+ExitDialog	OptionalCheckBox	CheckBox	135	190	220	40	2	WIXUI_EXITDIALOGOPTIONALCHECKBOX	[WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT]	Finish	
+ExitDialog	OptionalText	Text	135	110	220	80	196610		[WIXUI_EXITDIALOGOPTIONALTEXT]		
+ClipboardOptions	Desktop	CheckBox	20	111	324	17	3	DESKTOPSHORTCUT	Also create a desktop shortcut	Back	
+ClipboardOptions	Header	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner		
+ClipboardOptions	Heading	Text	18	14	285	18	196611		{\WixUI_Font_Bigger}Installation options		
+ClipboardOptions	Line	Line	0	44	370	0	1				
+ClipboardOptions	Location	Text	20	60	330	16	3		{\WixUI_Font_Title}Install for your Windows account		
+ClipboardOptions	Path	Text	20	78	330	30	131075		[INSTALLFOLDER]		
+ClipboardOptions	Back	PushButton	180	243	56	17	3		&Back	Next	
+ClipboardOptions	Register	Text	20	146	330	34	3		Setup adds Private Clipboard to Start. Your saved clipboard history and preferences stay on this PC.		
+ClipboardOptions	Default	Text	20	185	330	40	3		If Private Clipboard is running, choose Quit Private Clipboard from its tray menu before continuing.		
+ClipboardOptions	Bottom	Line	0	234	370	0	1				
+ClipboardOptions	Next	PushButton	236	243	56	17	3		&Next	Cancel	
+ClipboardOptions	Cancel	PushButton	304	243	56	17	3		Cancel	Desktop	
+ErrorDlg	N	PushButton	100	80	56	17	3		&No		
+ErrorDlg	Y	PushButton	100	80	56	17	3		&Yes		
+ErrorDlg	ErrorText	Text	48	15	205	60	131075		Information text		
+ErrorDlg	A	PushButton	100	80	56	17	3		Cancel		
+ErrorDlg	C	PushButton	100	80	56	17	3		Cancel		
+ErrorDlg	ErrorIcon	Icon	15	15	24	24	5242881		WixUI_Ico_Info		Information icon|
+ErrorDlg	I	PushButton	100	80	56	17	3		&Ignore		
+ErrorDlg	O	PushButton	100	80	56	17	3		OK		
+ErrorDlg	R	PushButton	100	80	56	17	3		&Retry		
+FilesInUse	Description	Text	20	23	280	20	196611		Some files that need to be updated are currently in use.		
+FilesInUse	Text	Text	20	55	330	30	3		The following applications are using files that need to be updated by this setup. Close these applications and then click &Retry to continue setup or Exit to exit it.		
+FilesInUse	Title	Text	15	6	200	15	196611		{\WixUI_Font_Title}Files in Use		
+FilesInUse	BottomLine	Line	0	234	370	0	1				
+FilesInUse	Retry	PushButton	304	243	56	17	3		&Retry	Ignore	
+FilesInUse	Ignore	PushButton	235	243	56	17	3		&Ignore	Exit	
+FilesInUse	Exit	PushButton	166	243	56	17	3		E&xit	BannerBitmap	
+FilesInUse	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	Retry	
+FilesInUse	BannerLine	Line	0	44	370	0	1				
+FilesInUse	List	ListBox	20	87	330	130	7	FileInUseProcess			
+MsiRMFilesInUse	Description	Text	20	23	280	20	196611		Some files that need to be updated are currently in use.		
+MsiRMFilesInUse	Text	Text	20	55	330	45	3		The following applications are using files that need to be updated by this setup. You can let Setup Wizard close them and attempt to restart them or reboot the machine later.		
+MsiRMFilesInUse	Title	Text	15	6	200	15	196611		{\WixUI_Font_Title}Files in Use		
+MsiRMFilesInUse	Cancel	PushButton	304	243	56	17	3		Cancel	ShutdownOption	
+MsiRMFilesInUse	OK	PushButton	240	243	56	17	3		OK	Cancel	
+MsiRMFilesInUse	BottomLine	Line	0	234	370	0	1				
+MsiRMFilesInUse	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	OK	
+MsiRMFilesInUse	BannerLine	Line	0	44	370	0	1				
+MsiRMFilesInUse	List	ListBox	20	100	330	80	7	FileInUseProcess			
+MsiRMFilesInUse	ShutdownOption	RadioButtonGroup	26	190	305	45	3	WixUIRMOption		BannerBitmap	
+PrepareDlg	Description	Text	135	70	220	20	196611		Please wait while the Setup Wizard prepares to guide you through the installation.		
+PrepareDlg	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard		
+PrepareDlg	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Cancel	
+PrepareDlg	Back	PushButton	180	243	56	17	1		&Back		
+PrepareDlg	Next	PushButton	236	243	56	17	1		&Next		
+PrepareDlg	Cancel	PushButton	304	243	56	17	3		Cancel	Bitmap	
+PrepareDlg	BottomLine	Line	0	234	370	0	1				
+PrepareDlg	ActionData	Text	135	125	220	30	196611				
+PrepareDlg	ActionText	Text	135	100	220	20	196611				
+CancelDlg	Text	Text	48	15	194	30	131075		Are you sure you want to cancel [ProductName] installation?		
+CancelDlg	Icon	Icon	15	15	24	24	5242881		WixUI_Ico_Info		Information icon|
+CancelDlg	No	PushButton	132	57	56	17	3		&No	Yes	
+CancelDlg	Yes	PushButton	72	57	56	17	3		&Yes	No	
+ProgressDlg	Back	PushButton	180	243	56	17	1		&Back	Next	
+ProgressDlg	Next	PushButton	236	243	56	17	1		&Next	Cancel	
+ProgressDlg	Cancel	PushButton	304	243	56	17	3		Cancel	BannerBitmap	
+ProgressDlg	BottomLine	Line	0	234	370	0	1				
+ProgressDlg	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	Back	
+ProgressDlg	BannerLine	Line	0	44	370	0	1				
+ProgressDlg	ActionText	Text	70	100	285	10	3				
+ProgressDlg	TextInstalling	Text	20	65	330	35	131074		Please wait while the Setup Wizard installs [ProductName].		
+ProgressDlg	TitleInstalling	Text	20	15	330	15	196610		{\WixUI_Font_Title}Installing [ProductName]		
+ProgressDlg	TextChanging	Text	20	65	330	35	131074		Please wait while the Setup Wizard changes [ProductName].		
+ProgressDlg	TitleChanging	Text	20	15	330	15	196610		{\WixUI_Font_Title}Changing [ProductName]		
+ProgressDlg	TextRepairing	Text	20	65	330	35	131074		Please wait while the Setup Wizard repairs [ProductName].		
+ProgressDlg	TitleRepairing	Text	20	15	330	15	196610		{\WixUI_Font_Title}Repairing [ProductName]		
+ProgressDlg	TextRemoving	Text	20	65	330	35	131074		Please wait while the Setup Wizard removes [ProductName].		
+ProgressDlg	TitleRemoving	Text	20	15	330	15	196610		{\WixUI_Font_Title}Removing [ProductName]		
+ProgressDlg	TextUpdating	Text	20	65	330	35	131074		Please wait while the Setup Wizard updates [ProductName].		
+ProgressDlg	TitleUpdating	Text	20	15	330	15	196610		{\WixUI_Font_Title}Updating [ProductName]		
+ProgressDlg	ProgressBar	ProgressBar	20	115	330	10	65537		Progress done		
+ProgressDlg	StatusLabel	Text	20	100	50	10	3		Status:		
+ResumeDlg	Description	Text	135	80	220	60	196611		Setup will apply the requested changes to [ProductName]. Click Continue to proceed or Cancel to exit.		
+ResumeDlg	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Confirm changes to [ProductName]		
+ResumeDlg	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+ResumeDlg	Back	PushButton	156	243	56	17	1		&Back	Install	
+ResumeDlg	Cancel	PushButton	304	243	56	17	3		Cancel	Bitmap	
+ResumeDlg	BottomLine	Line	0	234	370	0	1				
+ResumeDlg	Install	PushButton	212	243	80	17	8388610		&Continue	InstallNoShield	
+ResumeDlg	InstallNoShield	PushButton	212	243	80	17	2		&Continue	Cancel	
+WaitForCostingDlg	Text	Text	48	15	194	30	3		Please wait while the installer finishes determining your disk space requirements.		
+WaitForCostingDlg	Icon	Icon	15	15	24	24	5242881		WixUI_Ico_Exclam		Exclamation icon|
+WaitForCostingDlg	Return	PushButton	102	57	56	17	3		&Return		
+OutOfRbDiskDlg	Description	Text	20	20	280	20	196611		Disk space required for the installation exceeds available disk space.		
+OutOfRbDiskDlg	Text	Text	20	53	330	90	3		The highlighted volumes do not have enough disk space available for the currently selected features. You can remove some files from the highlighted volumes, install fewer features, or select a different destination drive. Alternatively, you may choose to disable the installer's rollback functionality. Disabling rollback prevents the installer from restoring your computer's original state should the installation be interrupted in any way. Click Yes if you wish to take the risk of disabling rollback.		
+OutOfRbDiskDlg	Title	Text	15	6	200	15	196611		{\WixUI_Font_Title}Out of Disk Space		
+OutOfRbDiskDlg	BottomLine	Line	0	234	370	0	1				
+OutOfRbDiskDlg	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	No	
+OutOfRbDiskDlg	BannerLine	Line	0	44	370	0	1				
+OutOfRbDiskDlg	No	PushButton	304	243	56	17	3		&No	Yes	
+OutOfRbDiskDlg	Yes	PushButton	240	243	56	17	3		&Yes	BannerBitmap	
+OutOfRbDiskDlg	VolumeList	VolumeCostList	20	150	330	70	4587527		{120}{70}{70}{70}{70}		
+OutOfDiskDlg	Description	Text	20	20	280	20	196611		Disk space required for the installation exceeds available disk space.		
+OutOfDiskDlg	Text	Text	20	53	330	60	3		The highlighted volumes do not have enough disk space available for the currently selected features. You can remove some files from the highlighted volumes, install fewer features, or select a different destination drive.		
+OutOfDiskDlg	Title	Text	15	6	200	15	196611		{\WixUI_Font_Title}Out of Disk Space		
+OutOfDiskDlg	OK	PushButton	304	243	56	17	3		OK	BannerBitmap	
+OutOfDiskDlg	BottomLine	Line	0	234	370	0	1				
+OutOfDiskDlg	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	OK	
+OutOfDiskDlg	BannerLine	Line	0	44	370	0	1				
+OutOfDiskDlg	VolumeList	VolumeCostList	20	120	330	100	393223		{120}{70}{70}{70}{70}		
+WelcomeDlg	Description	Text	135	80	220	60	196611		Setup will install [ProductName] [ProductVersion] for your Windows account. Click Next to review your options or Cancel to exit.		
+WelcomeDlg	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard		
+WelcomeDlg	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+WelcomeDlg	Back	PushButton	180	243	56	17	1		&Back	Next	
+WelcomeDlg	Next	PushButton	236	243	56	17	3		&Next	Cancel	
+WelcomeDlg	Cancel	PushButton	304	243	56	17	3		Cancel	Bitmap	
+WelcomeDlg	BottomLine	Line	0	234	370	0	1				
+WelcomeDlg	PatchDescription	Text	135	80	220	60	196611		The Setup Wizard will update [ProductName] on your computer. Click Next to continue or Cancel to exit the Setup Wizard.		
+VerifyReadyDlg	Remove	PushButton	212	243	80	17	8388608		&Remove	RemoveNoShield	
+VerifyReadyDlg	Back	PushButton	156	243	56	17	3		&Back	BannerBitmap	
+VerifyReadyDlg	Cancel	PushButton	304	243	56	17	3		Cancel	Back	
+VerifyReadyDlg	BottomLine	Line	0	234	370	0	1				
+VerifyReadyDlg	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	Install	
+VerifyReadyDlg	BannerLine	Line	0	44	370	0	1				
+VerifyReadyDlg	Install	PushButton	212	243	80	17	8388608		&Install	InstallNoShield	
+VerifyReadyDlg	InstallNoShield	PushButton	212	243	80	17	0		&Install	Change	
+VerifyReadyDlg	Change	PushButton	212	243	80	17	8388608		&Change	ChangeNoShield	
+VerifyReadyDlg	ChangeNoShield	PushButton	212	243	80	17	0		&Change	Repair	
+VerifyReadyDlg	Repair	PushButton	212	243	80	17	0		Re&pair	Remove	
+VerifyReadyDlg	RemoveNoShield	PushButton	212	243	80	17	0		&Remove	Update	
+VerifyReadyDlg	Update	PushButton	212	243	80	17	8388608		&Update	UpdateNoShield	
+VerifyReadyDlg	UpdateNoShield	PushButton	212	243	80	17	0		&Update	Cancel	
+VerifyReadyDlg	InstallTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to install [ProductName]		
+VerifyReadyDlg	InstallText	Text	25	70	320	80	2		Click Install to install [ProductName] [ProductVersion]. To review your choices, click Back. To leave without installing, click Cancel.		
+VerifyReadyDlg	ChangeTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to change [ProductName]		
+VerifyReadyDlg	ChangeText	Text	25	70	320	80	2		Click Change to begin the installation. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.		
+VerifyReadyDlg	RepairTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to repair [ProductName]		
+VerifyReadyDlg	RepairText	Text	25	70	320	80	131074		Click Repair to repair the installation of [ProductName]. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.		
+VerifyReadyDlg	RemoveTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to remove [ProductName]		
+VerifyReadyDlg	RemoveText	Text	25	70	320	80	131074		Click Remove to uninstall [ProductName]. Your clipboard history and preferences will stay on this PC.		
+VerifyReadyDlg	UpdateTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to update [ProductName]		
+VerifyReadyDlg	UpdateText	Text	25	70	320	80	131074		Click Update to update [ProductName] from your computer. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.		
+MaintenanceTypeDlg	Description	Text	25	23	340	20	196611		Select the operation you wish to perform.		
+MaintenanceTypeDlg	Title	Text	15	6	340	15	196611		{\WixUI_Font_Title}Change, repair, or remove installation		
+MaintenanceTypeDlg	Back	PushButton	180	243	56	17	3		&Back	Next	
+MaintenanceTypeDlg	Next	PushButton	236	243	56	17	1		&Next	Cancel	
+MaintenanceTypeDlg	Cancel	PushButton	304	243	56	17	3		Cancel	BannerBitmap	
+MaintenanceTypeDlg	BottomLine	Line	0	234	370	0	1				
+MaintenanceTypeDlg	BannerBitmap	Bitmap	0	0	370	44	1		WixUI_Bmp_Banner	ChangeButton	
+MaintenanceTypeDlg	BannerLine	Line	0	44	370	0	1				
+MaintenanceTypeDlg	ChangeText	Text	60	85	280	20	3		Lets you change the way features are installed.		
+MaintenanceTypeDlg	RepairText	Text	60	138	280	30	3		Repairs errors in the most recent installation by fixing missing and corrupt files, shortcuts, and registry entries.		
+MaintenanceTypeDlg	RemoveText	Text	60	191	280	20	131075		Removes [ProductName] from your computer.		
+MaintenanceTypeDlg	ChangeButton	PushButton	40	65	80	17	3		&Change	RepairButton	Change Installation|
+MaintenanceTypeDlg	RepairButton	PushButton	40	118	80	17	3		Re&pair	RemoveButton	Repair Installation|
+MaintenanceTypeDlg	ChangeDisabledText	Text	60	85	280	20	131074		[ProductName] has no independently selectable features.		
+MaintenanceTypeDlg	RemoveButton	PushButton	40	171	80	17	3		&Remove	Back	Remove Installation|
+MaintenanceTypeDlg	RepairDisabledText	Text	60	138	280	30	131074		[ProductName] cannot be repaired.		
+MaintenanceTypeDlg	RemoveDisabledText	Text	60	191	280	20	131074		[ProductName] cannot be removed.		
+MaintenanceWelcomeDlg	Description	Text	135	70	220	60	196611		You can repair or remove [ProductName]. Quit the app from its tray menu, then click Next to continue.		
+MaintenanceWelcomeDlg	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard		
+MaintenanceWelcomeDlg	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
+MaintenanceWelcomeDlg	Back	PushButton	180	243	56	17	1		&Back	Next	
+MaintenanceWelcomeDlg	Next	PushButton	236	243	56	17	3		&Next	Cancel	
+MaintenanceWelcomeDlg	Cancel	PushButton	304	243	56	17	3		Cancel	Bitmap	
+MaintenanceWelcomeDlg	BottomLine	Line	0	234	370	0	1				
+ConfirmRemoval	Description	Text	135	80	220	60	196611		Click Remove to uninstall [ProductName]. Your saved clipboard history and preferences will remain on this PC.		
+ConfirmRemoval	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Remove [ProductName]?		
+ConfirmRemoval	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Remove	
+ConfirmRemoval	Cancel	PushButton	304	243	56	17	3		Cancel	Bitmap	
+ConfirmRemoval	BottomLine	Line	0	234	370	0	1				
+ConfirmRemoval	Remove	PushButton	212	243	80	17	3		&Remove	Cancel	

@@ -1,0 +1,4 @@
+# MSI tables require tab-separated fields and their original line endings.
+installer/ui/*.idt -text -whitespace
+installer/ui/Binary/* binary
+app.ico binary

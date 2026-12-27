@@ -16,3 +16,7 @@ Desktop.ini
 *.dpapi
 *.dpapi.*
 *.bak
+
+*.msi
+*.dpapi-*
+/dist/
