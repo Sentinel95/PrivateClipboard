@@ -2,14 +2,14 @@
 
 Private Clipboard saves text and images locally. Open history from the Windows tray or Mac menu bar, select an item, then paste it into your app. Each device keeps its own history.
 
-**Windows 0.9.5 is available as [source](#build-and-test).** The public Windows download below is version 0.8.1. It still has the 30-item limit and cannot open a database upgraded to 0.9.5.
+**Windows 0.9.5** adds searchable, encrypted history with no entry count or age limit. [Download the MSI installer](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64.msi) or choose the portable ZIP below.
 
 | Platform | Download | Open history | Paste |
 | --- | --- | --- | --- |
 | macOS 13 or later, Apple silicon and Intel | [PrivateClipboard.dmg](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.dmg) | Option + Command + V | Command + V |
-| Windows 11 x64 | [0.8.1 portable ZIP](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.1/PrivateClipboard.zip) · [Build 0.9.5](#build-and-test) | Win + V | Ctrl + V |
+| Windows 11 x64 | [0.9.5 MSI installer](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64.msi) · [Portable ZIP](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64-portable.zip) | Win + V | Ctrl + V |
 
-[Windows 0.8.1 release notes and checksum](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.1) · [Mac release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
+[Windows 0.9.5 release notes](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.9.5) · [SHA-256 checksums](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/SHA256SUMS.txt) · [Mac release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
 
 ## macOS
 
@@ -30,9 +30,9 @@ The Rust engine encrypts local history with a key stored in macOS Keychain. Text
 
 **Clearing history affects every saved item in the active database, including items hidden by a search.** Choose **No** (the default) to keep your search and history. Choose **Yes** to delete the saved text, images and thumbnails. Your current Windows clipboard and backups stay intact.
 
-### Install or upgrade a 0.9.5 build
+### Install or upgrade to 0.9.5
 
-Use the [packaging instructions](#package-the-msi-and-portable-zip) to create the MSI or portable ZIP.
+Download the [Windows installer](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64.msi) or [portable ZIP](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64-portable.zip). Both are unsigned. To verify a download, compare its SHA-256 hash with [SHA256SUMS.txt](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/SHA256SUMS.txt).
 
 1. Quit the existing app from its tray menu. The X only hides the panel. Keep a secure backup of the old data directory before upgrading if you may need to roll back.
 2. Double-click the unsigned x64 MSI. Click **Next**, review the installation folder and optional desktop shortcut, then click **Next** and **Install**. Select **Launch Private Clipboard** before clicking **Finish** or open the app from Start. Both checkboxes start unchecked. The portable ZIP also works. Extract it to a permanent folder before running `clipboard_tray.exe`. Use only one copy.
