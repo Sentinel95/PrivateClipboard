@@ -1,4 +1,5 @@
 #import "../src/Updates.h"
+#import "../src/PanelState.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -19,10 +20,20 @@ int main(void) {
         assert(!pcNewer(@"0.9.5",@"0.9.9") && !pcNewer(nil,@"0.9.9"));
         assert(!pcDue(NO,0,100) && pcDue(YES,0,100));
         assert(pcDue(YES,100,86500) && !pcDue(YES,100,86499) && pcDue(YES,200,100));
-        assert(!pcShouldHide(NO,YES,1,0) && pcShouldHide(YES,YES,2,0));
-        assert(pcShouldHide(NO,YES,2,2) && !pcShouldHide(NO,YES,3,2));
-        assert(!pcShouldHide(NO,NO,2,2) && pcShouldHide(YES,NO,0,0));
-        puts("PASS Mac release metadata, version order, offline defaults, daily interval and menu click ordering");
+        BOOL open = NO;
+        for (int i = 0; i < 10000; ++i) {
+            assert(pcChangePanel(&open, PCToggle, NO) == PCOpenPanel && open);
+            assert(pcChangePanel(&open, PCShow, NO) == PCNoChange && open);
+            assert(pcChangePanel(&open, PCOutside, YES) == PCNoChange && open);
+            assert(pcChangePanel(&open, PCToggle, NO) == PCClosePanel && !open);
+            assert(pcChangePanel(&open, PCOutside, NO) == PCNoChange && !open);
+        }
+        assert(pcChangePanel(&open, PCShow, NO) == PCOpenPanel);
+        assert(pcChangePanel(&open, PCOutside, NO) == PCClosePanel && !open);
+        assert(pcChangePanel(&open, PCHide, NO) == PCNoChange);
+        assert(pcChangePanel(&open, PCToggle, YES) == PCNoChange && !open);
+        puts("PASS 10000 panel cycles, repeated show, outside dismissal and modal guards");
+        puts("PASS Mac release metadata, version order, offline defaults, daily interval");
     }
     return 0;
 }

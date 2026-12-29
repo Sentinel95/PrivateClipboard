@@ -49,8 +49,3 @@ static BOOL pcNewer(NSString *version, NSString *installed) {
 static BOOL pcDue(BOOL enabled, double last, double now) {
     return enabled && (last <= 0 || now < last || now - last >= 86400);
 }
-
-// A status button can take focus before the click action reaches the controller.
-static BOOL pcShouldHide(BOOL visible, BOOL statusClick, NSInteger eventNumber, NSInteger dismissed) {
-    return visible || (statusClick && eventNumber > 0 && eventNumber == dismissed);
-}

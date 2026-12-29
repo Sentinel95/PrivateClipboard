@@ -2,18 +2,20 @@
 
 Private Clipboard saves text and images locally. Open history from the Windows tray or Mac menu bar, select an item, then paste it into your app. Each device keeps its own history.
 
-**Version 0.9.9 for Windows and macOS** keep a searchable, encrypted history without a fixed entry count or age limit. On both platforms, **Clear History** is on the main panel. Confirming removes every saved item in the active history, including items hidden by a search.
+**macOS 0.9.10 and Windows 0.9.9** keep a searchable, encrypted history without a fixed entry count or age limit. On both platforms, **Clear History** is on the main panel. Confirming removes every saved item in the active history, including items hidden by a search.
 
 | Platform | Download | Open history | Paste |
 | --- | --- | --- | --- |
-| macOS 13 or later, Apple silicon and Intel | [Universal DMG](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.9/PrivateClipboard-0.9.9-macOS-universal.dmg) | Option + Command + V | Command + V |
+| macOS 13 or later, Apple silicon and Intel | [Universal DMG](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.10/PrivateClipboard-0.9.10-macOS-universal.dmg) | Option + Command + V | Command + V |
 | Windows 11 x64 | [Setup EXE](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/windows/0.9.9/PrivateClipboard-0.9.9-x64-Setup.exe) · [MSI](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/windows/0.9.9/PrivateClipboard-0.9.9-x64.msi) · [Portable ZIP](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/windows/0.9.9/PrivateClipboard-0.9.9-x64-portable.zip) | Win + V | Ctrl + V |
 
-[Mac notes](macos/README.md) · [Mac checksums](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.9/SHA256SUMS-macOS.txt) · [Windows checksums](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/windows/0.9.9/SHA256SUMS-Windows.txt)
+[Mac notes](macos/README.md) · [Mac checksums](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.10/SHA256SUMS-macOS.txt) · [Windows checksums](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/windows/0.9.9/SHA256SUMS-Windows.txt)
 
 Use one Windows installer. **Setup EXE** is recommended if a previous MSI showed error 2721. Both installers ask for confirmation before closing the running app. The Mac DMG uses drag and drop.
 
 ## macOS
+
+**0.9.10** fixes a second click that could immediately reopen history when the panel lost focus. It keeps the 0.9.9 history database and preferences.
 
 Quit the old app from the menu bar before replacing it in **Applications**. If you might need to go back to 0.8.0, back up your existing Mac history first. The 0.9.5 history format carries over. Upgrading from 0.8.0 migrates the file on first launch.
 

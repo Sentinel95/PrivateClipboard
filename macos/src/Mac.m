@@ -6,6 +6,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #import "Updates.h"
+#import "PanelState.h"
 
 typedef struct Store Store;
 extern Store *pc_open(const char *, const void *);
@@ -198,7 +199,7 @@ static NSImage *symbol(NSString *name, NSString *desc) {
     NSTimer *timer, *updateTimer;
     NSURLSessionDataTask *checkTask;
     NSString *availableVersion;
-    NSInteger dismissedClick;
+    BOOL historyOpen;
     int lockFD;
 }
 static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ctx) {
@@ -260,27 +261,35 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
                                    &handler);
     [self bindShortcut];
     __weak Controller *weak = self;
-    eventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
-                                                         handler:^NSEvent *(NSEvent *e) {
-                                                           return [weak handleKey:e] ? nil : e;
-                                                         }];
+    NSEventMask input = NSEventMaskKeyDown | NSEventMaskLeftMouseDown |
+                        NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    eventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:input handler:^NSEvent *(NSEvent *e) {
+        if (e.type == NSEventTypeKeyDown)
+            return [weak handleKey:e] ? nil : e;
+        [weak handleLocalClick:e];
+        return e;
+    }];
     timer = [NSTimer scheduledTimerWithTimeInterval:0.4
                                             repeats:YES
                                               block:^(NSTimer *t) {
                                                 [weak poll];
                                               }];
+    // A keyboard app switch can leave the pointer parked over the menu-bar icon.
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+        selector:@selector(otherAppActivated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     [self scheduleUpdates];
     if (![prefs boolForKey:@"Launched"] || pc_status(store) || installFailed) {
         [prefs setBool:YES forKey:@"Launched"];
-        [self openPanel:NO];
+        [self changePanel:PCShow explicit:NO];
     }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
-    if (store)
-        [self toggle:nil];
+    if (store && !historyOpen && !showMenu && !alertOpen)
+        [self changePanel:PCShow explicit:YES];
     return NO;
 }
 - (void)applicationWillTerminate:(NSNotification *)n {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [timer invalidate];
     [updateTimer invalidate];
     [checkTask cancel];
@@ -330,6 +339,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     panel.delegate = self;
     panel.hidesOnDeactivate = NO;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
     NSVisualEffectView *v = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
     v.wantsLayer = YES;
     v.layer.cornerRadius = 15;
@@ -405,7 +415,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         return;
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
     NSInteger stamp = pb.changeCount;
-    if (panel.isVisible)
+    if (historyOpen)
         [self updateHint];
     if (stamp == last)
         return;
@@ -422,7 +432,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
             }
         }
     }
-    if (refresh && panel.isVisible)
+    if (refresh && historyOpen)
         [self reload];
 }
 - (void)updateHint {
@@ -541,22 +551,33 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
 - (void)toggle:(id)sender {
     if (alertOpen || showMenu)
         return;
-    if (sender == status.button && NSApp.currentEvent.type == NSEventTypeRightMouseUp) {
-        [self menu:sender];
-        return;
+    if (sender == status.button) {
+        NSEventType type = NSApp.currentEvent.type;
+        if (type == NSEventTypeRightMouseUp) {
+            [self menu:sender];
+            return;
+        }
+        // The left press owns this gesture, even if the button also sends a release.
+        if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseDown)
+            return;
     }
-    BOOL clicked = sender == status.button;
-    NSInteger number = clicked ? NSApp.currentEvent.eventNumber : 0;
-    BOOL hide = pcShouldHide(panel.isVisible, clicked, number, dismissedClick);
-    dismissedClick = 0;
-    if (!hide)
-        [self openPanel:YES];
-    else if (panel.isVisible)
-        [self closePanel:YES];
+    [self changePanel:PCToggle explicit:YES];
 }
-- (void)openPanel:(BOOL)explicit {
+- (void)changePanel:(PCPanelRequest)request explicit:(BOOL)explicit {
     if (!store)
         return;
+    switch (pcChangePanel(&historyOpen, request, alertOpen || (showMenu && request != PCShow))) {
+    case PCOpenPanel:
+        [self presentHistory:explicit];
+        break;
+    case PCClosePanel:
+        [self dismissHistory:request != PCOutside];
+        break;
+    case PCNoChange:
+        break;
+    }
+}
+- (void)presentHistory:(BOOL)explicit {
     [self poll];
     now = nil;
     if (explicit && !paused) {
@@ -590,7 +611,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     [panel makeKeyAndOrderFront:nil];
     [panel makeFirstResponder:search];
 }
-- (void)closePanel:(BOOL)restore {
+- (void)dismissHistory:(BOOL)restore {
     NSRunningApplication *app = previous;
     previous = nil;
     [panel orderOut:nil];
@@ -601,12 +622,37 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     if (restore && app && !app.terminated)
         [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 }
-- (void)windowDidResignKey:(NSNotification *)n {
-    if (panel.isVisible && !showMenu && !alertOpen) {
-        NSEvent *event = NSApp.currentEvent;
-        dismissedClick = event.type == NSEventTypeLeftMouseDown ? event.eventNumber : 0;
-        [self closePanel:NO];
-    }
+// A status item can take key focus before its action runs. Do not dismiss on
+// windowDidResignKey. Only clicks outside our UI and real app switches dismiss.
+- (BOOL)overStatusItem:(NSPoint)point {
+    NSWindow *anchor = status.button.window;
+    return anchor && NSPointInRect(point, anchor.frame);
+}
+- (void)handleLocalClick:(NSEvent *)event {
+    if (!historyOpen || event.window == panel || event.window == status.button.window)
+        return;
+    NSPoint point = event.window ? [event.window convertPointToScreen:event.locationInWindow]
+                                 : event.locationInWindow;
+    if (![self overStatusItem:point])
+        [self changePanel:PCOutside explicit:NO];
+}
+- (void)applicationDidResignActive:(NSNotification *)notification {
+    if (!historyOpen)
+        return;
+    if ([self overStatusItem:NSEvent.mouseLocation])
+        return;
+    [self changePanel:PCOutside explicit:NO];
+}
+- (void)otherAppActivated:(NSNotification *)notification {
+    if (!historyOpen || NSApp.isActive)
+        return;
+    NSRunningApplication *app = notification.userInfo[NSWorkspaceApplicationKey];
+    if (app && app.processIdentifier != NSProcessInfo.processInfo.processIdentifier &&
+        [app isEqual:NSWorkspace.sharedWorkspace.frontmostApplication])
+        [self changePanel:PCOutside explicit:NO];
+}
+- (void)applicationDidHide:(NSNotification *)notification {
+    [self changePanel:PCOutside explicit:NO];
 }
 - (void)choose:(id)sender {
     NSInteger row = sender == table ? table.clickedRow : table.selectedRow;
@@ -643,7 +689,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     }
     if (pc_put(store, image, copy.bytes, copy.length))
         [thumbs removeAllObjects];
-    [self closePanel:YES];
+    [self changePanel:PCHide explicit:YES];
 }
 - (BOOL)handleKey:(NSEvent *)event {
     if (!panel.isKeyWindow || event.window != panel || alertOpen || showMenu)
@@ -658,7 +704,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
             [self reload];
             [panel makeFirstResponder:search];
         } else {
-            [self closePanel:YES];
+            [self changePanel:PCHide explicit:YES];
         }
         return YES;
     }
@@ -750,7 +796,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     alertOpen = NO;
     if (version && availableVersion && result == NSAlertFirstButtonReturn)
         [self viewUpdate:nil];
-    else if (panel.isVisible)
+    else if (historyOpen)
         [panel makeKeyAndOrderFront:nil];
 }
 - (void)checkUpdates:(id)sender {
@@ -805,7 +851,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
 - (void)menu:(NSButton *)sender {
     NSMenu *m = [NSMenu new];
     m.autoenablesItems = NO;
-    if (!panel.isVisible)
+    if (!historyOpen)
         [self add:@"Show History" action:@selector(showHistory:) menu:m];
     [self add:paused ? @"Resume Capture" : @"Pause Capture" action:@selector(pause:) menu:m];
     NSMenuItem *li = [self add:login.status == 2 ? @"Approve in Login Items…" : @"Open at Login"
@@ -837,11 +883,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
                      atLocation:NSMakePoint(0, sender.isFlipped ? NSMaxY(sender.bounds) : 0)
                          inView:sender];
     showMenu = NO;
-    if (panel.isVisible)
+    if (historyOpen)
         [panel makeKeyAndOrderFront:nil];
 }
 - (void)showHistory:(id)sender {
-    [self openPanel:YES];
+    [self changePanel:PCShow explicit:YES];
 }
 - (void)pause:(id)sender {
     paused = !paused;
