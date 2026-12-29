@@ -1,237 +1,427 @@
-// The Cocoa client owns a Store on the main thread. The writer only sees
-// immutable snapshots. Nothing from the pasteboard is sent over the network.
+// The AppKit controller confines each Store and its SQLite connection to the main thread.
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
+use rusqlite::{params, Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{c_char, CStr},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
+    io::{self, Read},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
+    path::Path,
 };
 use zeroize::Zeroizing;
-const MAX: usize = 30;
 const M: usize = 1024 * 1024;
-const BUDGET: usize = 128 * M;
-const MAGIC: &[u8] = b"PCMAC01\0";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 type Key = Zeroizing<[u8; 32]>;
-#[derive(Clone, PartialEq, Eq)]
-struct Clip {
-    image: bool,
-    data: Arc<Zeroizing<Vec<u8>>>,
-}
-#[derive(Default, Clone, PartialEq, Eq)]
-struct History(Vec<Clip>);
+type Bytes = Zeroizing<Vec<u8>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn valid(image: bool, b: &[u8]) -> bool {
     if image {
-        b.len() <= 48 * M && b.starts_with(b"\x89PNG\r\n\x1a\n")
+        b.len() <= 48 * M && b.starts_with(PNG)
     } else {
         !b.is_empty() && b.len() <= 2 * M && std::str::from_utf8(b).is_ok()
     }
 }
-impl History {
-    fn put(&mut self, image: bool, b: &[u8]) -> bool {
-        if !valid(image, b) {
-            return false;
-        }
-        if let Some(i) = self
-            .0
-            .iter()
-            .position(|c| c.image == image && c.data.as_slice() == b)
-        {
-            if i == 0 {
-                return false;
-            }
-            self.0[..=i].rotate_right(1);
-            return true;
-        }
-        self.0.insert(
-            0,
-            Clip {
-                image,
-                data: Arc::new(Zeroizing::new(b.to_vec())),
-            },
-        );
-        self.0.truncate(MAX);
-        self.trim(BUDGET);
-        true
-    }
-    fn trim(&mut self, limit: usize) {
-        let mut bytes = 0;
-        self.0.retain(|c| {
-            bytes += c.data.len();
-            bytes <= limit
-        })
-    }
-    fn encode(&self, key: &Key) -> Result<Vec<u8>, ()> {
-        let mut raw = Zeroizing::new(Vec::with_capacity(
-            1 + self.0.iter().map(|c| 5 + c.data.len()).sum::<usize>(),
-        ));
-        raw.push(self.0.len() as u8);
-        for c in &self.0 {
-            raw.push(c.image as u8);
-            raw.extend((c.data.len() as u32).to_le_bytes());
-            raw.extend_from_slice(&c.data);
-        }
-        let mut n = [0; 12];
-        getrandom::getrandom(&mut n).map_err(|_| ())?;
-        let mut out = MAGIC.to_vec();
-        out.extend(n);
-        out.extend(
-            Aes256Gcm::new((&**key).into())
-                .encrypt(Nonce::from_slice(&n), raw.as_slice())
-                .map_err(|_| ())?,
-        );
-        Ok(out)
-    }
-    fn decode(file: &[u8], key: &Key) -> Option<Self> {
-        if file.len() > BUDGET + 1024 {
-            return None;
-        }
-        let bytes = file.strip_prefix(MAGIC)?;
-        let (iv, ct) = bytes.split_at_checked(12)?;
+
+// The record ID and field name separate ciphertexts for text, image digests and PNGs.
+fn aad(id: i64, kind: u8) -> [u8; 9] {
+    let mut a = [kind; 9];
+    a[..8].copy_from_slice(&id.to_le_bytes());
+    a
+}
+fn seal(key: &Key, id: i64, kind: u8, b: &[u8]) -> Result<Vec<u8>> {
+    let mut iv = [0u8; 12];
+    getrandom::getrandom(&mut iv).map_err(|_| "randomness unavailable")?;
+    let mut out = Vec::with_capacity(28 + b.len());
+    out.extend(iv);
+    out.extend(
+        Aes256Gcm::new((&**key).into())
+            .encrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: b,
+                    aad: &aad(id, kind),
+                },
+            )
+            .map_err(|_| "encryption failed")?,
+    );
+    Ok(out)
+}
+fn open(key: &Key, id: i64, kind: u8, b: &[u8]) -> Result<Bytes> {
+    let (iv, ct) = b.split_at_checked(12).ok_or("short record")?;
+    Ok(Zeroizing::new(
+        Aes256Gcm::new((&**key).into())
+            .decrypt(
+                Nonce::from_slice(iv),
+                Payload {
+                    msg: ct,
+                    aad: &aad(id, kind),
+                },
+            )
+            .map_err(|_| "cannot read record")?,
+    ))
+}
+
+// Only v0.8.0 used a one-byte count and a combined payload budget.
+mod legacy {
+    use super::*;
+    pub const MAGIC: &[u8] = b"PCMAC01\0";
+    const LIMIT: usize = 128 * M;
+    pub fn decode(data: &[u8], key: &Key) -> Result<Vec<(bool, Bytes)>> {
+        let (iv, ct) = data
+            .strip_prefix(MAGIC)
+            .and_then(|s| s.split_at_checked(12))
+            .ok_or("legacy header")?;
         let plain = Zeroizing::new(
             Aes256Gcm::new((&**key).into())
                 .decrypt(Nonce::from_slice(iv), ct)
-                .ok()?,
+                .map_err(|_| "unreadable legacy file")?,
         );
-        Self::parse(&plain)
+        parse(&plain)
     }
-    fn parse(raw: &[u8]) -> Option<Self> {
-        let (&count, mut bytes) = raw.split_first()?;
-        if count as usize > MAX {
-            return None;
+    pub(super) fn parse(raw: &[u8]) -> Result<Vec<(bool, Bytes)>> {
+        let (&count, mut bytes) = raw.split_first().ok_or("missing count")?;
+        if count > 30 {
+            return Err("invalid legacy count".into());
         }
-        let mut list = Vec::new();
+        let mut rows = Vec::new();
         let mut total = 0;
         for _ in 0..count {
-            let (head, rest) = bytes.split_at_checked(5)?;
+            let (head, tail) = bytes.split_at_checked(5).ok_or("short header")?;
             let image = match head[0] {
                 0 => false,
                 1 => true,
-                _ => return None,
+                _ => return Err("invalid kind".into()),
             };
-            let len = u32::from_le_bytes(head[1..].try_into().ok()?) as usize;
-            let (data, rest) = rest.split_at_checked(len)?;
-            total += len;
-            if total > BUDGET || !valid(image, data) {
-                return None;
+            let size = u32::from_le_bytes(head[1..].try_into()?) as usize;
+            total += size;
+            let (data, tail) = tail.split_at_checked(size).ok_or("short data")?;
+            if total > LIMIT || !valid(image, data) {
+                return Err("invalid legacy entry".into());
             }
-            list.push(Clip {
+            rows.push((image, Zeroizing::new(data.to_vec())));
+            bytes = tail;
+        }
+        if !bytes.is_empty() {
+            return Err("invalid trailing bytes".into());
+        }
+        Ok(rows)
+    }
+    pub fn read(f: File, key: &Key) -> Result<Vec<(bool, Bytes)>> {
+        if f.metadata()?.len() > (LIMIT + 1024) as u64 {
+            return Err("oversized legacy file".into());
+        }
+        let mut b = Vec::new();
+        f.take((LIMIT + 1025) as u64).read_to_end(&mut b)?;
+        decode(&b, key)
+    }
+}
+
+struct Entry {
+    id: i64,
+    image: bool,
+    // Text is searchable in RAM. For persisted images only the digest stays resident.
+    value: Bytes,
+    memory_image: Option<Bytes>,
+}
+struct Vault {
+    conn: Connection,
+    key: Key,
+}
+const CHECK: &[u8] = b"Private Clipboard Mac 2";
+impl Vault {
+    fn connect(path: &Path, key: Key) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        conn.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+        )?;
+        Ok(Self { conn, key })
+    }
+    fn create(path: &Path, key: Key) -> Result<Self> {
+        let v = Self::connect(path, key)?;
+        v.conn.execute_batch(
+            "PRAGMA auto_vacuum=FULL;
+            CREATE TABLE meta(check_value BLOB NOT NULL);
+            CREATE TABLE clips(id INTEGER PRIMARY KEY, recent INTEGER UNIQUE NOT NULL,
+                value BLOB NOT NULL, png BLOB);",
+        )?;
+        v.conn.execute(
+            "INSERT INTO meta VALUES(?)",
+            [seal(&v.key, 0, b'K', CHECK)?],
+        )?;
+        Ok(v)
+    }
+    fn read_index(&self) -> Result<(Vec<Entry>, i64)> {
+        let check: Vec<u8> = self.conn.query_row(
+            "SELECT check_value FROM meta WHERE length(check_value)<128",
+            [],
+            |r| r.get(0),
+        )?;
+        if open(&self.key, 0, b'K', &check)?.as_slice() != CHECK {
+            return Err("wrong database".into());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id,recent,length(value),value,length(png) FROM clips ORDER BY recent DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut entries = Vec::new();
+        let mut clock = 0;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let recent: i64 = row.get(1)?;
+            let n: usize = row.get(2)?;
+            let png: Option<usize> = row.get(4)?;
+            let image = png.is_some();
+            if id < 1
+                || recent < 1
+                || n > 2 * M + 28
+                || png.is_some_and(|n| !(36..=48 * M + 28).contains(&n))
+            {
+                return Err("bad size or order".into());
+            }
+            let value = open(
+                &self.key,
+                id,
+                if image { b'I' } else { b'T' },
+                row.get_ref(3)?.as_blob()?,
+            )?;
+            let valid_value = if image {
+                value.len() == 32
+            } else {
+                valid(false, &value)
+            };
+            if !valid_value {
+                return Err("bad record".into());
+            }
+            entries.push(Entry {
+                id,
                 image,
-                data: Arc::new(Zeroizing::new(data.to_vec())),
+                value,
+                memory_image: None,
             });
-            bytes = rest;
+            clock = clock.max(recent).max(id);
         }
-        bytes.is_empty().then_some(Self(list))
+        Ok((entries, clock))
     }
-}
-fn load(path: &Path, key: &Key) -> io::Result<History> {
-    let f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
-        Err(e) => return Err(e),
-    };
-    let mut bytes = Vec::new();
-    f.take((BUDGET + 1025) as u64).read_to_end(&mut bytes)?;
-    History::decode(&bytes, key).ok_or(io::ErrorKind::InvalidData.into())
-}
-fn save(path: &Path, key: &Key, h: &History) -> io::Result<()> {
-    let tmp = path.with_extension("writing");
-    if let Err(e) = fs::remove_file(&tmp) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
+    fn image(&self, e: &Entry) -> Result<Bytes> {
+        let enc: Vec<u8> = self.conn.query_row(
+            "SELECT png FROM clips WHERE id=? AND length(png) BETWEEN 36 AND ?",
+            params![e.id, 48 * M + 28],
+            |r| r.get(0),
+        )?;
+        let bytes = open(&self.key, e.id, b'P', &enc)?;
+        if !valid(true, &bytes) || Sha256::digest(&bytes).as_slice() != e.value.as_slice() {
+            return Err("bad image".into());
         }
+        Ok(bytes)
     }
-    if h.0.is_empty() {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            r => r,
+    fn insert(&self, id: i64, image: bool, data: &[u8], value: &[u8]) -> Result<()> {
+        let v = seal(&self.key, id, if image { b'I' } else { b'T' }, value)?;
+        let png = if image {
+            Some(seal(&self.key, id, b'P', data)?)
+        } else {
+            None
         };
+        self.conn
+            .execute("INSERT INTO clips VALUES(?1,?1,?2,?3)", params![id, v, png])?;
+        Ok(())
     }
-    let enc = h
-        .encode(key)
-        .map_err(|_| io::Error::other("encryption failed"))?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(&enc)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(tmp, path)
 }
 #[derive(Default)]
-struct Queue {
-    pending: Option<History>,
-    stop: bool,
+struct Store {
+    entries: Vec<Entry>,
+    vault: Option<Vault>,
+    clock: i64,
+    image_cache: Option<(i64, Bytes)>,
     error: bool,
 }
-type Shared = Arc<(Mutex<Queue>, Condvar)>;
-struct Store {
-    history: History,
-    writer: Option<(Shared, JoinHandle<()>)>,
-}
 impl Store {
-    fn start(path: PathBuf, key: Key) -> io::Result<Self> {
-        let history = load(&path, &key)?;
-        let queue = Shared::default();
-        let q = queue.clone();
-        let worker = thread::Builder::new()
-            .name("Local save".into())
-            .spawn(move || loop {
-                let mut state = q.0.lock().unwrap();
-                while !state.stop && state.pending.is_none() {
-                    state = q.1.wait(state).unwrap()
-                }
-                let Some(snapshot) = state.pending.take() else {
-                    break;
-                };
-                drop(state);
-                let error = save(&path, &key, &snapshot).is_err();
-                q.0.lock().unwrap().error = error;
-            })?;
+    fn existing(path: &Path, key: Key) -> Result<Self> {
+        let v = Vault::connect(path, key)?;
+        let (entries, clock) = v.read_index()?;
         Ok(Self {
-            history,
-            writer: Some((queue, worker)),
+            entries,
+            clock,
+            vault: Some(v),
+            ..Self::default()
         })
     }
-    fn changed(&self) {
-        if let Some((q, _)) = &self.writer {
-            q.0.lock().unwrap().pending = Some(self.history.clone());
-            q.1.notify_one();
+    fn start(path: &Path, key: Key) -> Result<Self> {
+        let old = match File::open(path) {
+            Ok(mut f) => {
+                if !fs::symlink_metadata(path)?.is_file() {
+                    return Err("invalid store".into());
+                }
+                let mut magic = [0; 16];
+                f.read_exact(&mut magic)?;
+                if magic == *b"SQLite format 3\0" {
+                    return Self::existing(path, key);
+                }
+                if !magic.starts_with(legacy::MAGIC) {
+                    return Err("unrecognized file".into());
+                }
+                use std::io::Seek;
+                f.rewind()?;
+                legacy::read(f, &key)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        // Build next to the original. Never replace it until every item, including each PNG,
+        // has been read back from a freshly opened database and compared in original order.
+        let mut token = [0; 8];
+        getrandom::getrandom(&mut token).map_err(|_| "randomness unavailable")?;
+        let tmp = path.with_extension(format!("{:016x}.migrating", u64::from_ne_bytes(token)));
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| -> Result<()> {
+            let v = Vault::create(&tmp, key.clone())?;
+            let tx = v.conn.unchecked_transaction()?;
+            for (i, (image, b)) in old.iter().rev().enumerate() {
+                let digest;
+                let value = if *image {
+                    digest = Sha256::digest(b);
+                    digest.as_slice()
+                } else {
+                    b.as_slice()
+                };
+                v.insert(i as i64 + 1, *image, b, value)?;
+            }
+            tx.commit()?;
+            drop(v);
+            let mut check = Self::existing(&tmp, key.clone())?;
+            if check.entries.len() != old.len() {
+                return Err("incomplete migration".into());
+            }
+            for (i, (image, data)) in old.iter().enumerate() {
+                if check.entries[i].image != *image || check.get(i)? != data.as_slice() {
+                    return Err("verification failed".into());
+                }
+            }
+            drop(check);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            File::open(&tmp)?.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        result?;
+        Self::existing(path, key)
     }
-}
-impl Drop for Store {
-    fn drop(&mut self) {
-        if let Some((q, j)) = self.writer.take() {
-            q.0.lock().unwrap().stop = true;
-            q.1.notify_one();
-            let _ = j.join();
+    fn get(&mut self, i: usize) -> Result<&[u8]> {
+        let e = self.entries.get(i).ok_or("no entry")?;
+        if !e.image {
+            return Ok(&e.value);
         }
+        if let Some(data) = &e.memory_image {
+            return Ok(data);
+        }
+        if self.image_cache.as_ref().map(|x| x.0) != Some(e.id) {
+            self.image_cache = Some((e.id, self.vault.as_ref().ok_or("missing vault")?.image(e)?));
+        }
+        Ok(&self.image_cache.as_ref().unwrap().1)
+    }
+    fn put(&mut self, image: bool, b: &[u8]) -> Result<bool> {
+        if !valid(image, b) {
+            return Ok(false);
+        }
+        let hash;
+        let value = if image {
+            hash = Sha256::digest(b);
+            hash.as_slice()
+        } else {
+            b
+        };
+        let next = self.clock.checked_add(1).ok_or("invalid sequence")?;
+        let entry = if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.image == image && e.value.as_slice() == value)
+        {
+            if i == 0 {
+                return Ok(false);
+            }
+            if let Some(v) = &self.vault {
+                if v.conn.execute(
+                    "UPDATE clips SET recent=? WHERE id=?",
+                    params![next, self.entries[i].id],
+                )? != 1
+                {
+                    return Err("missing item".into());
+                }
+            }
+            self.entries.remove(i)
+        } else {
+            if let Some(v) = &self.vault {
+                v.insert(next, image, b, value)?
+            }
+            Entry {
+                id: next,
+                image,
+                value: Zeroizing::new(value.to_vec()),
+                memory_image: (image && self.vault.is_none()).then(|| Zeroizing::new(b.to_vec())),
+            }
+        };
+        self.clock = next;
+        self.entries.insert(0, entry);
+        Ok(true)
+    }
+    fn remove(&mut self, i: usize) -> Result<bool> {
+        let Some(e) = self.entries.get(i) else {
+            return Ok(false);
+        };
+        if let Some(v) = &self.vault {
+            if v.conn.execute("DELETE FROM clips WHERE id=?", [e.id])? != 1 {
+                return Err("missing item".into());
+            }
+        }
+        self.entries.remove(i);
+        self.image_cache = None;
+        Ok(true)
+    }
+    fn clear(&mut self) -> Result<bool> {
+        if let Some(v) = &self.vault {
+            v.conn.execute("DELETE FROM clips", [])?;
+        }
+        self.entries.clear();
+        self.image_cache = None;
+        Ok(true)
+    }
+    fn report(&mut self, r: Result<bool>) -> bool {
+        self.error = r.is_err();
+        r.unwrap_or(false)
     }
 }
 mod bridge {
     use super::*;
-    // Caller provides valid pointers and lengths. pc_get borrows until next change.
+    // The caller supplies valid pointers and lengths. Borrowed bytes expire on the next
+    // mutable store call. Text-only access avoids reading image payloads during search.
     #[no_mangle]
     unsafe extern "C" fn pc_open(path: *const c_char, key: *const [u8; 32]) -> *mut Store {
-        let writer = if path.is_null() || key.is_null() {
+        let result = if path.is_null() || key.is_null() {
             None
         } else {
             let file = std::ffi::OsStr::from_bytes(CStr::from_ptr(path).to_bytes());
-            Store::start(file.into(), Zeroizing::new(*key)).ok()
+            Store::start(Path::new(file), Zeroizing::new(*key)).ok()
         };
-        Box::into_raw(Box::new(writer.unwrap_or_else(|| Store {
-            history: History::default(),
-            writer: None,
-        })))
+        Box::into_raw(Box::new(result.unwrap_or_default()))
     }
     #[no_mangle]
     unsafe extern "C" fn pc_close(s: *mut Store) {
@@ -239,176 +429,64 @@ mod bridge {
     }
     #[no_mangle]
     extern "C" fn pc_status(s: &Store) -> i32 {
-        match &s.writer {
-            None => 1,
-            Some((q, _)) if q.0.lock().unwrap().error => 2,
-            _ => 0,
+        if s.vault.is_none() {
+            1
+        } else if s.error {
+            2
+        } else {
+            0
         }
     }
     #[no_mangle]
     extern "C" fn pc_count(s: &Store) -> usize {
-        s.history.0.len()
+        s.entries.len()
     }
     #[no_mangle]
-    unsafe extern "C" fn pc_get(
-        s: &Store,
-        i: usize,
-        size: &mut usize,
-        image: &mut bool,
-    ) -> *const u8 {
-        let Some(c) = s.history.0.get(i) else {
+    extern "C" fn pc_text(s: &Store, i: usize, size: &mut usize) -> *const u8 {
+        *size = 0;
+        let Some(e) = s.entries.get(i).filter(|e| !e.image) else {
             return std::ptr::null();
         };
-        *size = c.data.len();
-        *image = c.image;
-        c.data.as_ptr()
+        *size = e.value.len();
+        e.value.as_ptr()
+    }
+    #[no_mangle]
+    extern "C" fn pc_get(s: &mut Store, i: usize, size: &mut usize, image: &mut bool) -> *const u8 {
+        *size = 0;
+        *image = false;
+        let Some(e) = s.entries.get(i) else {
+            return std::ptr::null();
+        };
+        *image = e.image;
+        match s.get(i) {
+            Ok(bytes) => {
+                *size = bytes.len();
+                bytes.as_ptr()
+            }
+            Err(_) => {
+                s.error = true;
+                std::ptr::null()
+            }
+        }
     }
     #[no_mangle]
     unsafe extern "C" fn pc_put(s: &mut Store, image: bool, p: *const u8, len: usize) -> bool {
         if p.is_null() || len > 48 * M {
             return false;
         }
-        let changed = s.history.put(image, std::slice::from_raw_parts(p, len));
-        if changed {
-            s.changed()
-        }
-        changed
+        let r = s.put(image, std::slice::from_raw_parts(p, len));
+        s.report(r)
     }
     #[no_mangle]
-    extern "C" fn pc_clear(s: &mut Store) {
-        s.history.0.clear();
-        s.changed()
+    extern "C" fn pc_clear(s: &mut Store) -> bool {
+        let r = s.clear();
+        s.report(r)
     }
     #[no_mangle]
-    extern "C" fn pc_delete(s: &mut Store, i: usize) {
-        if i < s.history.0.len() {
-            s.history.0.remove(i);
-            s.changed()
-        }
+    extern "C" fn pc_delete(s: &mut Store, i: usize) -> bool {
+        let r = s.remove(i);
+        s.report(r)
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn key() -> Key {
-        Zeroizing::new([73; 32])
-    }
-    fn temp() -> PathBuf {
-        let mut n = [0; 8];
-        getrandom::getrandom(&mut n).unwrap();
-        std::env::temp_dir().join(format!("pc-{:x}.sealed", u64::from_ne_bytes(n)))
-    }
-    fn sample() -> History {
-        let mut h = History::default();
-        h.put(false, "one 🪴\n  ".as_bytes());
-        h.put(true, b"\x89PNG\r\n\x1a\nimage");
-        h
-    }
-    #[test]
-    fn mixed_limit() {
-        let mut h = sample();
-        for n in 1..=29 {
-            assert!(h.put(false, n.to_string().as_bytes()))
-        }
-        assert_eq!(h.0.len(), 30);
-        assert!(h.0[29].image);
-        assert!(h.put(false, b"30"));
-        assert!(!h.0[29].image);
-        assert_eq!(h.0[29].data.as_slice(), b"1")
-    }
-    #[test]
-    fn duplicate_moves_to_top() {
-        let mut h = sample();
-        assert!(h.put(false, "one 🪴\n  ".as_bytes()));
-        assert_eq!(h.0.len(), 2);
-        assert!(!h.0[0].image);
-        assert!(!h.put(false, "one 🪴\n  ".as_bytes()))
-    }
-    #[test]
-    fn bounds() {
-        let mut h = History::default();
-        for bad in [b"".as_slice(), b"\xff", &vec![b'x'; 2 * M + 1]] {
-            assert!(!h.put(false, bad))
-        }
-        assert!(!h.put(true, b"text"));
-        assert!(h.0.is_empty())
-    }
-    #[test]
-    fn budget() {
-        let mut h = sample();
-        h.trim(15);
-        assert_eq!(h.0.len(), 1);
-        assert!(h.0[0].image)
-    }
-    #[test]
-    fn roundtrip() {
-        let h = sample();
-        let enc = h.encode(&key()).unwrap();
-        assert!(h == History::decode(&enc, &key()).unwrap());
-        assert_ne!(enc, h.encode(&key()).unwrap());
-        assert!(!enc.windows(5).any(|x| x == b"image"))
-    }
-    #[test]
-    fn invalid_key_and_corruption() {
-        let mut data = sample().encode(&key()).unwrap();
-        assert!(History::decode(&data, &Zeroizing::new([0; 32])).is_none());
-        for n in 0..data.len() {
-            assert!(History::decode(&data[..n], &key()).is_none());
-            data[n] ^= 1;
-            assert!(History::decode(&data, &key()).is_none());
-            data[n] ^= 1
-        }
-    }
-    #[test]
-    fn malformed() {
-        for b in [
-            &[1, 0, 2, 0, 0, 0, 9][..],
-            &[31],
-            &[0, 0],
-            &[1, 4, 1, 0, 0, 0, 4],
-            &[1, 0, 255, 255, 255, 255],
-        ] {
-            assert!(History::parse(b).is_none())
-        }
-    }
-    #[test]
-    fn atomic_and_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let p = temp();
-        let h = sample();
-        save(&p, &key(), &h).unwrap();
-        assert_eq!(
-            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(load(&p, &key()).unwrap() == h);
-        save(&p, &key(), &History::default()).unwrap();
-        assert!(!p.exists())
-    }
-    #[test]
-    fn preserve_unreadable() {
-        let p = temp();
-        fs::write(&p, b"broken").unwrap();
-        assert!(Store::start(p.clone(), key()).is_err());
-        assert_eq!(fs::read(&p).unwrap(), b"broken");
-        fs::remove_file(&p).unwrap()
-    }
-    #[test]
-    fn rapid_changes_then_quit() {
-        let p = temp();
-        let mut s = Store::start(p.clone(), key()).unwrap();
-        for i in 0..100 {
-            s.history.put(false, i.to_string().as_bytes());
-            s.changed()
-        }
-        drop(s);
-        let mut s = Store::start(p.clone(), key()).unwrap();
-        assert_eq!(s.history.0.len(), 30);
-        assert_eq!(s.history.0[0].data.as_slice(), b"99");
-        assert_eq!(s.history.0[29].data.as_slice(), b"70");
-        s.history.0.clear();
-        s.changed();
-        drop(s);
-        assert!(!p.exists())
-    }
-}
+mod tests;

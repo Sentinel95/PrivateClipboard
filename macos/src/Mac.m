@@ -13,8 +13,9 @@ extern int pc_status(Store *);
 extern size_t pc_count(Store *);
 extern const void *pc_get(Store *, size_t, size_t *, bool *);
 extern bool pc_put(Store *, bool, const void *, size_t);
-extern void pc_clear(Store *);
-extern void pc_delete(Store *, size_t);
+extern const void *pc_text(Store *, size_t, size_t *);
+extern bool pc_clear(Store *);
+extern bool pc_delete(Store *, size_t);
 
 static NSString *const title = @"Private Clipboard";
 static NSString *const identifier = @"com.sentinel95.privateclipboard";
@@ -58,7 +59,8 @@ static NSData *atIndex(Store *s, NSUInteger n, BOOL *isImage) {
     bool img = false;
     const void *p = pc_get(s, n, &len, &img);
     *isImage = img;
-    return p ? [NSData dataWithBytesNoCopy:(void *)p length:len freeWhenDone:NO] : nil;
+    // The next image lookup may release the Rust cache. Give AppKit its own bytes.
+    return p ? [NSData dataWithBytes:p length:len] : nil;
 }
 static NSImage *thumbnail(NSData *png, NSString **info) {
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)png, NULL);
@@ -180,7 +182,7 @@ static NSImage *symbol(NSString *name, NSString *desc) {
     NSTableView *table;
     NSSearchField *search;
     NSTextField *total, *empty, *hint;
-    NSButton *gear;
+    NSButton *gear, *clearButton;
     NSArray<NSNumber *> *index;
     NSCache *thumbs;
     NSInteger last, nowChange;
@@ -237,7 +239,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     if (combo < 0 || combo > 2)
         combo = 0;
     thumbs = [NSCache new];
-    thumbs.countLimit = 30;
+    thumbs.countLimit = 32; // Decoded previews only, independent of saved history.
     last = NSPasteboard.generalPasteboard.changeCount;
     Class provider = NSClassFromString(@"SMAppService");
     if ([provider respondsToSelector:@selector(mainAppService)])
@@ -302,7 +304,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
                                                     &shortcut) != noErr;
 }
 - (void)setIcon {
-    status.button.image = symbol(paused ? @"pause.circle" : @"doc.on.clipboard", title);
+    NSImage *mark = symbol(paused ? @"pause.circle" : @"doc.on.clipboard", title).copy;
+    mark.template = YES;
+    status.button.image = mark;
 }
 - (void)makePanel {
     panel = [[ClipboardPanel alloc] initWithContentRect:NSMakeRect(0, 0, 392, 470)
@@ -326,14 +330,22 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     v.material = NSVisualEffectMaterialPopover;
     v.state = NSVisualEffectStateActive;
     panel.contentView = v;
-    NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
-    icon.frame = NSMakeRect(13, 422, 34, 34);
+    // Use the bundled artwork here even if Finder has cached a previous version.
+    NSURL *art = [NSBundle.mainBundle URLForResource:@"PrivateClipboardMono" withExtension:@"icns"];
+    NSImage *mono = art ? [[NSImage alloc] initWithContentsOfURL:art] : nil;
+    NSImageView *icon = [NSImageView imageViewWithImage:mono ?: symbol(@"doc.on.clipboard", title)];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    icon.frame = NSMakeRect(9, 418, 46, 46);
     [v addSubview:icon];
-    [v addSubview:label(title, NSMakeRect(54, 427, 194, 23), 17, NSFontWeightSemibold)];
-    total = label(@"", NSMakeRect(252, 429, 80, 17), 12, NSFontWeightMedium);
-    total.alignment = NSTextAlignmentRight;
+    [v addSubview:label(title, NSMakeRect(58, 439, 152, 22), 16, NSFontWeightSemibold)];
+    total = label(@"", NSMakeRect(58, 419, 154, 18), 12, NSFontWeightRegular);
     total.textColor = NSColor.secondaryLabelColor;
     [v addSubview:total];
+    clearButton = [NSButton buttonWithTitle:@"Clear History" target:self action:@selector(clear:)];
+    clearButton.frame = NSMakeRect(214, 423, 126, 32);
+    clearButton.toolTip = @"Clear all saved text and images, including hidden search results";
+    clearButton.enabled = NO;
+    [v addSubview:clearButton];
     gear = [NSButton buttonWithImage:symbol(@"ellipsis.circle", @"Settings")
                               target:self
                               action:@selector(menu:)];
@@ -344,6 +356,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     search = [[NSSearchField alloc] initWithFrame:NSMakeRect(15, 384, 362, 26)];
     search.placeholderString = @"Search history";
     search.delegate = self;
+    search.sendsSearchStringImmediately = YES;
+    search.recentsAutosaveName = nil;
+    search.maximumRecents = 0;
+    search.accessibilityLabel = @"Search clipboard history";
     [v addSubview:search];
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(8, 39, 376, 333)];
     scroll.hasVerticalScroller = YES;
@@ -408,7 +424,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         hint.stringValue = @"Memory only · Check Keychain and restart the app";
         break;
     case 2:
-        hint.stringValue = @"Save failed · Check available disk space";
+        hint.stringValue = @"History error · Check disk space and saved data";
         break;
     default:
         hint.stringValue = paused          ? @"Capture paused · Resume from the ••• menu"
@@ -425,17 +441,24 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     NSUInteger count = pc_count(store);
     for (NSUInteger i = 0; i < count; i++) {
         if (q.length) {
-            BOOL image;
-            NSData *bytes = atIndex(store, i, &image);
-            NSString *value =
-                image ? @"Image PNG" : [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
-            if (![value localizedCaseInsensitiveContainsString:q])
-                continue;
+            @autoreleasepool {
+                size_t length = 0;
+                const void *text = pc_text(store, i, &length);
+                NSString *value = text ? [[NSString alloc] initWithBytes:text length:length
+                                                               encoding:NSUTF8StringEncoding]
+                                       : @"Image PNG";
+                if (![value localizedCaseInsensitiveContainsString:q])
+                    continue;
+            }
         }
         [matches addObject:@(i)];
     }
     index = matches.copy;
-    total.stringValue = [NSString stringWithFormat:@"%lu / 30", (unsigned long)count];
+    clearButton.enabled = count > 0;
+    total.stringValue = q.length
+        ? [NSString stringWithFormat:@"%lu of %lu saved", (unsigned long)index.count, (unsigned long)count]
+        : [NSString stringWithFormat:@"%lu saved", (unsigned long)count];
+    total.toolTip = total.stringValue;
     [self updateHint];
     empty.hidden = index.count > 0;
     empty.stringValue = q.length ? @"No matching copies"
@@ -458,16 +481,17 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         return nil;
     NSInteger i = index[row].integerValue;
     BOOL image = NO;
-    NSData *bytes = i < 0 ? now : atIndex(store, i, &image);
+    size_t textLength = 0;
+    const void *text = i < 0 ? NULL : pc_text(store, i, &textLength);
     NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, col.width, 61)];
-    if (image) {
-        // Cache thumbnails by identity of the immutable history allocation.
-        NSString *key = [NSString stringWithFormat:@"%p-%lu-%lu", bytes.bytes, (unsigned long)bytes.length,
-                                                   (unsigned long)bytes.hash];
+    if (i >= 0 && !text) {
+        // All mutations invalidate the cache. Searching never requests a full PNG.
+        NSNumber *key = @(i);
         NSArray *cached = [thumbs objectForKey:key];
         if (!cached) {
             NSString *info = nil;
-            NSImage *pic = thumbnail([NSData dataWithBytes:bytes.bytes length:bytes.length], &info);
+            NSData *bytes = atIndex(store, i, &image);
+            NSImage *pic = bytes ? thumbnail(bytes, &info) : nil;
             if (pic) {
                 cached = @[ pic, info ];
                 [thumbs setObject:cached forKey:key];
@@ -482,24 +506,25 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         [cell addSubview:label(cached ? cached[1] : @"PNG", NSMakeRect(101, 10, 190, 17), 12,
                                NSFontWeightRegular)];
     } else {
-        NSString *s = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+        NSString *s = i < 0 ? [[NSString alloc] initWithData:now encoding:NSUTF8StringEncoding]
+                            : [[NSString alloc] initWithBytes:text length:textLength encoding:NSUTF8StringEncoding];
         if (s.length > 500)
             s = [s substringToIndex:[s rangeOfComposedCharacterSequenceAtIndex:499].location];
         NSString *preview = [[s componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
             componentsJoinedByString:@"  "];
         if (![preview stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length)
             preview = @"Whitespace";
-        NSTextField *f = label(preview, NSMakeRect(13, 9, col.width - 72, 42), 14, NSFontWeightRegular);
+        NSTextField *f = label(preview, NSMakeRect(13, 9, col.width - 96, 42), 14, NSFontWeightRegular);
         f.maximumNumberOfLines = 2;
         f.cell.wraps = YES;
         f.lineBreakMode = NSLineBreakByWordWrapping;
         if ([f.cell cellSizeForBounds:f.bounds].height <= 23)
-            f.frame = NSMakeRect(13, 19, col.width - 72, 22);
+            f.frame = NSMakeRect(13, 19, col.width - 96, 22);
         f.autoresizingMask = NSViewWidthSizable;
         [cell addSubview:f];
     }
     NSString *marker = i < 0 ? @"Now" : [NSString stringWithFormat:@"%ld", (long)i + 1];
-    NSTextField *number = label(marker, NSMakeRect(col.width - 52, 22, 36, 17), 12, NSFontWeightMedium);
+    NSTextField *number = label(marker, NSMakeRect(col.width - 78, 22, 62, 17), 12, NSFontWeightMedium);
     number.alignment = NSTextAlignmentRight;
     number.textColor = NSColor.secondaryLabelColor;
     number.autoresizingMask = NSViewMinXMargin;
@@ -530,9 +555,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
             NSData *data =
                 [[pb stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
             if (data.length && data.length <= 2 * MiB && stamp == pb.changeCount) {
-                BOOL img;
-                NSData *first = atIndex(store, 0, &img);
-                if (!first || img || ![data isEqual:first]) {
+                size_t length = 0;
+                const void *first = pc_text(store, 0, &length);
+                if (!first || length != data.length || memcmp(first, data.bytes, length) != 0) {
                     now = data;
                     nowChange = stamp;
                 }
@@ -585,8 +610,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     }
     if (!data.length)
         return;
-    // The Rust buffer can move when the selected row becomes the newest.
-    NSData *copy = [NSData dataWithBytes:data.bytes length:data.length];
+    NSData *copy = data;
     if (i >= 0) {
         NSPasteboardItem *item = [NSPasteboardItem new];
         BOOL ok = image ? [item setData:copy forType:NSPasteboardTypePNG]
@@ -611,8 +635,17 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     if (!panel.isKeyWindow || event.window != panel || alertOpen || showMenu)
         return NO;
     NSUInteger flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if ([search.currentEditor isKindOfClass:NSTextView.class] &&
+        [(NSTextView *)search.currentEditor hasMarkedText])
+        return NO;
     if (event.keyCode == kVK_Escape) {
-        [self closePanel:YES];
+        if (search.stringValue.length) {
+            search.stringValue = @"";
+            [self reload];
+            [panel makeFirstResponder:search];
+        } else {
+            [self closePanel:YES];
+        }
         return YES;
     }
     if (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) {
@@ -639,6 +672,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
             [thumbs removeAllObjects];
             [self reload];
         }
+        return YES;
+    }
+    if ((flags & NSEventModifierFlagCommand) && event.keyCode == kVK_ANSI_F) {
+        [panel makeFirstResponder:search];
+        [search selectText:nil];
         return YES;
     }
     // A menu-bar app has no Edit menu. Route editing shortcuts to the field editor.
@@ -686,8 +724,6 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         entry.state = combo == i;
     }
     [m addItem:NSMenuItem.separatorItem];
-    NSMenuItem *clear = [self add:@"Clear History…" action:@selector(clear:) menu:m];
-    clear.enabled = pc_count(store) > 0;
     [self add:@"Quit Private Clipboard" action:@selector(quit:) menu:m];
     showMenu = YES;
     [m popUpMenuPositioningItem:nil
@@ -735,22 +771,35 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     }
 }
 - (void)clear:(id)sender {
+    if (alertOpen || !pc_count(store))
+        return;
     alertOpen = YES;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = @"Clear all saved copies?";
-    alert.informativeText =
-        @"This removes your saved text and images. The current Mac clipboard stays available.";
-    [alert addButtonWithTitle:@"Cancel"];
+    alert.messageText = @"Clear all saved text and images?";
+    alert.informativeText = pc_status(store) == 1
+        ? @"This clears the current session, including hidden results. Saved files and the Mac clipboard stay unchanged."
+        : @"This also deletes items hidden by your search. It cannot be undone. "
+          @"Your current Mac clipboard will stay unchanged.";
+    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Clear History"];
+    cancel.keyEquivalent = @"\r";
     alert.window.level = NSModalPanelWindowLevel;
     if ([alert runModal] == NSAlertSecondButtonReturn) {
-        pc_clear(store);
-        now = nil;
-        [thumbs removeAllObjects];
-        last = NSPasteboard.generalPasteboard.changeCount;
-        [self reload];
+        if (pc_clear(store)) {
+            now = nil;
+            search.stringValue = @"";
+            [thumbs removeAllObjects];
+            [self reload];
+        } else {
+            NSBeep();
+            [self updateHint];
+        }
     }
     alertOpen = NO;
+    [panel makeKeyAndOrderFront:nil];
+    [panel makeFirstResponder:search];
+    // A new copy made while the dialog was up belongs to the next capture.
+    [self poll];
 }
 - (void)quit:(id)sender {
     dispatch_async(dispatch_get_main_queue(), ^{

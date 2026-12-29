@@ -2,18 +2,20 @@
 
 Private Clipboard saves text and images locally. Open history from the Windows tray or Mac menu bar, select an item, then paste it into your app. Each device keeps its own history.
 
-**Windows 0.9.5** adds searchable, encrypted history with no entry count or age limit. [Download the MSI installer](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64.msi) or choose the portable ZIP below.
+**Version 0.9.5 for Mac and Windows** keeps a searchable, encrypted history without a fixed entry count or age limit. On both platforms, **Clear History** is on the main panel. Confirming removes every saved item in the active history, including items hidden by a search.
 
 | Platform | Download | Open history | Paste |
 | --- | --- | --- | --- |
-| macOS 13 or later, Apple silicon and Intel | [PrivateClipboard.dmg](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.8.0/PrivateClipboard.dmg) | Option + Command + V | Command + V |
+| macOS 13 or later, Apple silicon and Intel | [0.9.5 Universal DMG](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.5/PrivateClipboard-0.9.5-macOS-universal.dmg) | Option + Command + V | Command + V |
 | Windows 11 x64 | [0.9.5 MSI installer](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64.msi) · [Portable ZIP](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/PrivateClipboard-0.9.5-x64-portable.zip) | Win + V | Ctrl + V |
 
-[Windows 0.9.5 release notes](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.9.5) · [SHA-256 checksums](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/SHA256SUMS.txt) · [Mac release notes and checksums](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.8.0)
+[Windows 0.9.5 release notes](https://github.com/Sentinel95/PrivateClipboard/releases/tag/v0.9.5) · [SHA-256 checksums](https://github.com/Sentinel95/PrivateClipboard/releases/download/v0.9.5/SHA256SUMS.txt) · [Mac 0.9.5 notes](macos/README.md) · [Mac SHA-256 checksums](https://github.com/Sentinel95/PrivateClipboard/raw/refs/heads/main/downloads/macos/0.9.5/SHA256SUMS-macOS.txt)
 
 ## macOS
 
-Open the DMG, drag **Private Clipboard** into **Applications**, eject the disk image and launch the app. Click the menu-bar icon or press **Option + Command + V**. Type to search, then click a row or press Return. Use the three-dot menu to change the shortcut, pause capture, clear history or enable Open at Login.
+Quit the old app from the menu bar before replacing it in **Applications**. If you might need to go back to 0.8.0, back up your existing Mac history first. The first launch upgrades the file and verifies the saved copies. Earlier versions cannot read the new format.
+
+Open the DMG, drag **Private Clipboard** into **Applications**, eject the disk image and launch the app. The new icon is a black and white clipboard. Click the menu-bar icon or press **Option + Command + V**. Type to search and press **Command + A** to select the query. Click a row or press Return to restore it, then paste with **Command + V**.
 
 The Rust engine encrypts local history with a key stored in macOS Keychain. Text is visible while the panel is open. The Mac build is ad hoc signed and has no Apple notarization. macOS may block it. It was cross-compiled and has not been tested on Mac hardware.
 

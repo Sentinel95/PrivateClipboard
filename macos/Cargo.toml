@@ -1,6 +1,6 @@
 [package]
 name = "private_clipboard_mac"
-version = "0.8.0"
+version = "0.9.5"
 edition = "2021"
 publish = false
 
@@ -11,6 +11,8 @@ crate-type = ["staticlib", "rlib"]
 aes-gcm = {version="0.10.3",default-features=false,features=["aes","alloc"]}
 getrandom="0.2"
 zeroize="1.8"
+rusqlite = "0.37"
+sha2 = "0.10"
 
 [profile.release]
 opt-level=3

@@ -9,9 +9,13 @@ volume="$work/Private Clipboard"
 bundle="$volume/Private Clipboard.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp Info.plist "$bundle/Contents/"
-cp PrivateClipboard.icns Notices.txt "$bundle/Contents/Resources/"
+cp PrivateClipboard.icns "$bundle/Contents/Resources/PrivateClipboardMono.icns"
+cp Notices.txt "$bundle/Contents/Resources/"
 cp -R Rust "$bundle/Contents/Resources/"
-cargo test --locked --lib
+cargo test --locked --release --lib
+cargo build --release --locked --target-dir "$work/host"
+xcrun clang -O2 tests/bridge.c "$work/host/release/libprivate_clipboard_mac.a" -lsqlite3 -framework Security -o "$work/bridge"
+"$work/bridge"
 for arch in arm64 x86_64; do
   rustarch="${arch/arm64/aarch64}-apple-darwin"
   cargo build --locked --release --target "$rustarch" --target-dir "$work/target"
@@ -19,7 +23,7 @@ for arch in arm64 x86_64; do
     src/Mac.m "$work/target/$rustarch/release/libprivate_clipboard_mac.a" \
     -framework Cocoa -framework Carbon -framework ImageIO -framework ServiceManagement \
     -framework Security -framework QuartzCore -framework CoreGraphics -framework CoreFoundation \
-    -Wl,-dead_strip -o "$work/$arch"
+    -lsqlite3 -Wl,-dead_strip -o "$work/$arch"
 done
 xcrun lipo -create "$work/x86_64" "$work/arm64" -output "$bundle/Contents/MacOS/PrivateClipboard"
 codesign --force --sign - "$bundle"
