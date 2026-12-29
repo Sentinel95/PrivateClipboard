@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="{4028943D-A839-4ADF-948D-EFDCEBC3302E}" Name="Private Clipboard"
-           Language="1033" Version="0.9.5" Manufacturer="Sentinel95"
+  <Product Id="{FC35191E-8CD6-41F2-93D1-A766B95AB44F}" Name="Private Clipboard"
+           Language="1033" Version="0.9.9" Manufacturer="Sentinel95"
            UpgradeCode="{8D8E5559-4586-4887-9DD0-612B9244C405}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"/>
+    <Binary Id="AppExit" SourceFile="AppExit.dll"/>
+    <Binary Id="WixUI_Bmp_Banner" SourceFile="ui/Binary/Binary.WixUI_Bmp_Banner"/>
+    <Binary Id="WixUI_Bmp_Dialog" SourceFile="ui/Binary/Binary.WixUI_Bmp_Dialog"/>
+    <Binary Id="WixUI_Ico_Exclam" SourceFile="ui/Binary/Binary.WixUI_Ico_Exclam"/>
+    <Binary Id="WixUI_Ico_Info" SourceFile="ui/Binary/Binary.WixUI_Ico_Info"/>
     <Icon Id="PrivateClipboard.ico" SourceFile="app.ico"/>
     <Property Id="ARPPRODUCTICON" Value="PrivateClipboard.ico"/>
     <Property Id="WixUIRMOption" Value="UseRM"/>

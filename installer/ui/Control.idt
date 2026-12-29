@@ -32,7 +32,7 @@ ClipboardOptions	Location	Text	20	60	330	16	3		{\WixUI_Font_Title}Install for yo
 ClipboardOptions	Path	Text	20	78	330	30	131075		[INSTALLFOLDER]		
 ClipboardOptions	Back	PushButton	180	243	56	17	3		&Back	Next	
 ClipboardOptions	Register	Text	20	146	330	34	3		Setup adds Private Clipboard to Start. Your saved clipboard history and preferences stay on this PC.		
-ClipboardOptions	Default	Text	20	185	330	40	3		If Private Clipboard is running, choose Quit Private Clipboard from its tray menu before continuing.		
+ClipboardOptions	Default	Text	20	185	330	40	3		After you click Install, setup will close Private Clipboard if it is running. Your saved history will stay on this PC.		
 ClipboardOptions	Bottom	Line	0	234	370	0	1				
 ClipboardOptions	Next	PushButton	236	243	56	17	3		&Next	Cancel	
 ClipboardOptions	Cancel	PushButton	304	243	56	17	3		Cancel	Desktop	
@@ -148,7 +148,7 @@ VerifyReadyDlg	RemoveNoShield	PushButton	212	243	80	17	0		&Remove	Update
 VerifyReadyDlg	Update	PushButton	212	243	80	17	8388608		&Update	UpdateNoShield	
 VerifyReadyDlg	UpdateNoShield	PushButton	212	243	80	17	0		&Update	Cancel	
 VerifyReadyDlg	InstallTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to install [ProductName]		
-VerifyReadyDlg	InstallText	Text	25	70	320	80	2		Click Install to install [ProductName] [ProductVersion]. To review your choices, click Back. To leave without installing, click Cancel.		
+VerifyReadyDlg	InstallText	Text	25	70	320	80	2		Click Install to close any running copy of [ProductName] and install version [ProductVersion]. Click Back to review your choices or Cancel to leave without installing.		
 VerifyReadyDlg	ChangeTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to change [ProductName]		
 VerifyReadyDlg	ChangeText	Text	25	70	320	80	2		Click Change to begin the installation. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.		
 VerifyReadyDlg	RepairTitle	Text	15	15	300	15	196610		{\WixUI_Font_Title}Ready to repair [ProductName]		
@@ -174,7 +174,7 @@ MaintenanceTypeDlg	ChangeDisabledText	Text	60	85	280	20	131074		[ProductName] ha
 MaintenanceTypeDlg	RemoveButton	PushButton	40	171	80	17	3		&Remove	Back	Remove Installation|
 MaintenanceTypeDlg	RepairDisabledText	Text	60	138	280	30	131074		[ProductName] cannot be repaired.		
 MaintenanceTypeDlg	RemoveDisabledText	Text	60	191	280	20	131074		[ProductName] cannot be removed.		
-MaintenanceWelcomeDlg	Description	Text	135	70	220	60	196611		You can repair or remove [ProductName]. Quit the app from its tray menu, then click Next to continue.		
+MaintenanceWelcomeDlg	Description	Text	135	70	220	60	196611		You can repair or remove [ProductName]. Setup will close the running app after you confirm.		
 MaintenanceWelcomeDlg	Title	Text	135	20	220	60	196611		{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard		
 MaintenanceWelcomeDlg	Bitmap	Bitmap	0	0	370	234	1		WixUI_Bmp_Dialog	Back	
 MaintenanceWelcomeDlg	Back	PushButton	180	243	56	17	1		&Back	Next	

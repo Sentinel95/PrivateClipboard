@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(sys.argv[1]).resolve()
 OUT = Path(sys.argv[2]).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
-NAME = "PrivateClipboard-0.9.5-x64"
+NAME = "PrivateClipboard-0.9.9-x64"
 NAMES = ("clipboard_tray.exe", "Notices.txt", "Readme.txt")
 
 def output(*cmd):
@@ -77,7 +77,7 @@ def verify(msi, stage):
     summary = output("msiinfo", "suminfo", msi)
     assert "Template: x64;1033" in summary and "Source: 10 " in summary
     props = {r["Property"]:r["Value"] for r in table("Property")}
-    assert props["ProductVersion"] == "0.9.5" and props["ProductName"] == "Private Clipboard"
+    assert props["ProductVersion"] == "0.9.9" and props["ProductName"] == "Private Clipboard"
     assert "ALLUSERS" not in props and len(table("Upgrade")) == 2
     assert table("LaunchCondition")[0]["Condition"] == "NOT WIX_DOWNGRADE_DETECTED"
     dirs = {row["Directory"]:row for row in table("Directory")}
@@ -159,7 +159,25 @@ def verify(msi, stage):
     assert start["Argument"] == "OpenClipboard" and start["Argument"] not in actions
     assert start["Condition"] == 'WIXUI_EXITDIALOGOPTIONALCHECKBOX = "1" AND NOT Installed'
     print("PASS  modal wizard, explicit Install, Back, Cancel, maintenance and opt-in choices")
-    launch, = table("CustomAction")
+    custom = {row["Action"]:row for row in table("CustomAction")}
+    assert set(custom) == {"OpenClipboard","AppExit"}
+    close = custom["AppExit"]
+    assert (close["Type"],close["Source"],close["Target"]) == ("1","AppExit","AppExit")
+    assert subprocess.check_output(["msiinfo","extract",msi,"Binary.AppExit"]) == (stage/"AppExit.dll").read_bytes()
+    assert [r["Name"] for r in table("Binary")] == ["AppExit","WixUI_Bmp_Banner","WixUI_Bmp_Dialog","WixUI_Ico_Exclam","WixUI_Ico_Info"]
+    assert "ClipboardSetup" not in output("msiinfo","streams",msi)
+    assert " AppExit" in output("x86_64-w64-mingw32-objdump","-p",stage/"AppExit.dll")
+    print("PASS  AppExit action, ordered Binary table, stream and exported entry point")
+    for name in ("InstallUISequence", "InstallExecuteSequence"):
+        entries = [row for row in table(name) if row["Action"] == "AppExit"]
+        assert len(entries)==1 and entries[0]["Condition"] == "NOT UPGRADINGPRODUCTCODE AND NOT PCEXITCONFIRMED"
+    ex = {row["Action"]:int(row["Sequence"]) for row in table("InstallExecuteSequence")}
+    assert seq["WelcomeDlg"] < seq["AppExit"] < seq["ProgressDlg"] < seq["ExecuteAction"]
+    assert seq["ConfirmRemoval"] < seq["AppExit"]
+    assert ex["CostFinalize"] < ex["AppExit"] < ex["InstallValidate"] < ex["RemoveExistingProducts"]
+    assert "close" in controls["VerifyReadyDlg","InstallText"]["Text"].lower()
+    print("PASS  close action only after wizard confirmation, before file locks and old version removal")
+    launch = custom["OpenClipboard"]
     assert (launch["Action"],launch["Type"],launch["Source"]) == ("OpenClipboard","210","ApplicationFile")
     extract = stage / "extracted"
     extract.mkdir()
@@ -179,10 +197,16 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copyfile(ROOT/"installer"/NAMES[2],stage/NAMES[2])
     shutil.copyfile(ROOT/"installer"/"PrivateClipboard.wxs",stage/"PrivateClipboard.wxs")
     msi=stage/(NAME+".msi")
+    ui = stage/"ui"
+    shutil.copytree(ROOT/"installer"/"ui",ui)
+    subprocess.run(["x86_64-w64-mingw32-gcc-posix", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-Os", "-s", "-shared", ROOT/"installer"/"close-app.c",
+                    "-o",stage/"AppExit.dll", "-lmsi", "-ladvapi32","-luser32"],check=True)
     subprocess.run(["wixl","-a","x64","-o",msi,"PrivateClipboard.wxs"],cwd=stage,check=True)
-    ui = ROOT/"installer"/"ui"
     arguments = [arg for source in sorted(ui.glob("*.idt")) for arg in ("-i",source.name)]
     subprocess.run(["msibuild",msi,*arguments],cwd=ui,check=True)
+    subprocess.run(["msibuild",msi,"-q",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('AppExit', 'NOT UPGRADINGPRODUCTCODE AND NOT PCEXITCONFIRMED', 1300)"],check=True)
     verify(msi,stage)
     shutil.copyfile(msi, OUT/msi.name)
     portable = OUT/(NAME+"-portable.zip")
@@ -192,3 +216,17 @@ with tempfile.TemporaryDirectory() as tmp:
     with zipfile.ZipFile(portable) as z:
         assert z.testzip() is None and z.read(NAMES[0])==EXE.read_bytes()
     print("PASS  portable ZIP contents and executable match")
+
+    # The alternate setup links AppExit directly. It installs this same MSI
+    # after confirmation without asking the engine to extract the helper.
+    shutil.copyfile(msi,stage/"package.msi")
+    shutil.copyfile(ROOT/"installer"/"setup.rc",stage/"setup.rc")
+    subprocess.run(["x86_64-w64-mingw32-windres","setup.rc","-O","coff","-o","setup.o"],cwd=stage,check=True)
+    setup=stage/(NAME+"-Setup.exe")
+    subprocess.run(["x86_64-w64-mingw32-gcc-posix","-std=c11","-Wall","-Wextra","-Werror",
+                    "-Os","-s","-municode","-mwindows",ROOT/"installer"/"setup.c",
+                    ROOT/"installer"/"close-app.c",stage/"setup.o","-o",setup,"-lmsi",
+                    "-lole32","-ladvapi32","-luser32"],check=True)
+    assert setup.read_bytes().count(msi.read_bytes())==1
+    shutil.copyfile(setup,OUT/setup.name)
+    print("PASS  alternative setup embeds exactly the verified MSI")

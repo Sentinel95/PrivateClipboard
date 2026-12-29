@@ -7,9 +7,9 @@ CostFinalize		1000
 FatalError		-3
 UserExit		-2
 ExitDialog		-1
-ExecuteAction		1300
+ExecuteAction		1301
 PrepareDlg		49
-ProgressDlg		1299
+ProgressDlg		1300
 ResumeDlg	Installed AND (RESUME OR Preselected OR REINSTALL) AND NOT WixUI_InstallMode AND NOT REMOVE	1297
 WelcomeDlg	NOT Installed OR PATCH	1298
 MaintenanceWelcomeDlg	Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH AND NOT REMOVE AND NOT REINSTALL	950
@@ -18,3 +18,4 @@ LaunchConditions		100
 ValidateProductID		700
 MigrateFeatureStates		1200
 ConfirmRemoval	Installed AND REMOVE AND NOT WixUI_InstallMode	1295
+AppExit	NOT UPGRADINGPRODUCTCODE AND NOT PCEXITCONFIRMED	1299

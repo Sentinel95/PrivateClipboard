@@ -5,6 +5,7 @@
 #import <Security/Security.h>
 #include <sys/file.h>
 #include <unistd.h>
+#import "Updates.h"
 
 typedef struct Store Store;
 extern Store *pc_open(const char *, const void *);
@@ -194,7 +195,10 @@ static NSImage *symbol(NSString *name, NSString *desc) {
     NSInteger combo;
     id eventMonitor;
     id<LoginItem> login;
-    NSTimer *timer;
+    NSTimer *timer, *updateTimer;
+    NSURLSessionDataTask *checkTask;
+    NSString *availableVersion;
+    NSInteger dismissedClick;
     int lockFD;
 }
 static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ctx) {
@@ -248,7 +252,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     status.button.toolTip = title;
     status.button.target = self;
     status.button.action = @selector(toggle:);
-    [status.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
+    [status.button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseUp];
     [self setIcon];
     [self makePanel];
     EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -265,18 +269,21 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
                                               block:^(NSTimer *t) {
                                                 [weak poll];
                                               }];
+    [self scheduleUpdates];
     if (![prefs boolForKey:@"Launched"] || pc_status(store) || installFailed) {
         [prefs setBool:YES forKey:@"Launched"];
         [self openPanel:NO];
     }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
-    if (store && !panel.isVisible)
-        [self openPanel:YES];
+    if (store)
+        [self toggle:nil];
     return NO;
 }
 - (void)applicationWillTerminate:(NSNotification *)n {
     [timer invalidate];
+    [updateTimer invalidate];
+    [checkTask cancel];
     if (shortcut)
         UnregisterEventHotKey(shortcut);
     if (handler)
@@ -304,7 +311,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
                                                     &shortcut) != noErr;
 }
 - (void)setIcon {
-    NSImage *mark = symbol(paused ? @"pause.circle" : @"doc.on.clipboard", title).copy;
+    NSImage *mark = symbol(paused ? @"pause.circle" : availableVersion ? @"arrow.down.circle" : @"doc.on.clipboard", title).copy;
     mark.template = YES;
     status.button.image = mark;
 }
@@ -538,10 +545,14 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         [self menu:sender];
         return;
     }
-    if (panel.isVisible)
-        [self closePanel:YES];
-    else
+    BOOL clicked = sender == status.button;
+    NSInteger number = clicked ? NSApp.currentEvent.eventNumber : 0;
+    BOOL hide = pcShouldHide(panel.isVisible, clicked, number, dismissedClick);
+    dismissedClick = 0;
+    if (!hide)
         [self openPanel:YES];
+    else if (panel.isVisible)
+        [self closePanel:YES];
 }
 - (void)openPanel:(BOOL)explicit {
     if (!store)
@@ -591,8 +602,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 }
 - (void)windowDidResignKey:(NSNotification *)n {
-    if (panel.isVisible && !showMenu && !alertOpen)
+    if (panel.isVisible && !showMenu && !alertOpen) {
+        NSEvent *event = NSApp.currentEvent;
+        dismissedClick = event.type == NSEventTypeLeftMouseDown ? event.eventNumber : 0;
         [self closePanel:NO];
+    }
 }
 - (void)choose:(id)sender {
     NSInteger row = sender == table ? table.clickedRow : table.selectedRow;
@@ -704,6 +718,90 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
     entry.target = self;
     return entry;
 }
+- (NSString *)installedVersion {
+    return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+}
+- (void)viewUpdate:(id)sender {
+    if (!pcNewer(availableVersion, self.installedVersion))
+        return;
+    NSString *address = [NSString stringWithFormat:
+        @"https://github.com/Sentinel95/PrivateClipboard/tree/main/downloads/macos/%@", availableVersion];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:address]];
+}
+- (void)showUpdateResult:(NSString *)version {
+    if (alertOpen || showMenu)
+        return;
+    alertOpen = YES;
+    NSAlert *alert = [NSAlert new];
+    if (!version) {
+        alert.messageText = @"Couldn’t check for updates";
+        alert.informativeText = @"Check your internet connection and try again later.";
+    } else if (availableVersion) {
+        alert.messageText = [NSString stringWithFormat:@"Private Clipboard %@ is available", version];
+        alert.informativeText = @"View the Mac download on GitHub. You choose when to install it.";
+        [alert addButtonWithTitle:@"View on GitHub"];
+        [alert addButtonWithTitle:@"Later"].keyEquivalent = @"\033";
+    } else {
+        alert.messageText = @"Private Clipboard is up to date";
+        alert.informativeText = [@"Installed version " stringByAppendingString:self.installedVersion];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    NSModalResponse result = [alert runModal];
+    alertOpen = NO;
+    if (version && availableVersion && result == NSAlertFirstButtonReturn)
+        [self viewUpdate:nil];
+    else if (panel.isVisible)
+        [panel makeKeyAndOrderFront:nil];
+}
+- (void)checkUpdates:(id)sender {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    BOOL manual = sender != nil;
+    double nowTime = NSDate.date.timeIntervalSince1970;
+    if (checkTask || (!manual && !pcDue([prefs boolForKey:@"DailyUpdateChecks"],
+                                        [prefs doubleForKey:@"LastUpdateCheck"], nowTime)))
+        return;
+    [prefs setDouble:nowTime forKey:@"LastUpdateCheck"];
+    NSURL *url = [NSURL URLWithString:
+        @"https://raw.githubusercontent.com/Sentinel95/PrivateClipboard/main/downloads/macos/latest.json"];
+    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    configuration.timeoutIntervalForResource = 15;
+    configuration.HTTPCookieStorage = nil;
+    configuration.URLCredentialStorage = nil;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+    checkTask = [session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *reply, NSError *error) {
+        NSString *version = !error && [reply isKindOfClass:NSHTTPURLResponse.class] &&
+            ((NSHTTPURLResponse *)reply).statusCode == 200 && [url isEqual:reply.URL] ? pcMacVersion(data) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->checkTask = nil;
+            if (version) {
+                self->availableVersion = pcNewer(version, self.installedVersion) ? version : nil;
+                self->status.button.toolTip = self->availableVersion ?
+                    [NSString stringWithFormat:@"Private Clipboard %@ available", version] : title;
+                [self setIcon];
+            }
+            if (manual)
+                [self showUpdateResult:version];
+        });
+    }];
+    [checkTask resume];
+    [session finishTasksAndInvalidate];
+}
+- (void)scheduleUpdates {
+    [updateTimer invalidate];
+    updateTimer = nil;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"DailyUpdateChecks"])
+        return;
+    [self checkUpdates:nil];
+    __weak Controller *weak = self;
+    updateTimer = [NSTimer scheduledTimerWithTimeInterval:3600 repeats:YES block:^(NSTimer *t) {
+        [weak checkUpdates:nil];
+    }];
+}
+- (void)toggleUpdates:(id)sender {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    [prefs setBool:![prefs boolForKey:@"DailyUpdateChecks"] forKey:@"DailyUpdateChecks"];
+    [self scheduleUpdates];
+}
 - (void)menu:(NSButton *)sender {
     NSMenu *m = [NSMenu new];
     m.autoenablesItems = NO;
@@ -723,6 +821,15 @@ static OSStatus hotkeyHandler(EventHandlerCallRef call, EventRef event, void *ct
         entry.tag = i;
         entry.state = combo == i;
     }
+    [m addItem:NSMenuItem.separatorItem];
+    [self add:[@"Version " stringByAppendingString:self.installedVersion] action:NULL menu:m].enabled = NO;
+    if (availableVersion)
+        [self add:[NSString stringWithFormat:@"View Update %@…", availableVersion]
+            action:@selector(viewUpdate:) menu:m];
+    [self add:checkTask ? @"Checking for Updates…" : @"Check for Updates…"
+        action:@selector(checkUpdates:) menu:m].enabled = checkTask == nil;
+    [self add:@"Check Daily for Updates" action:@selector(toggleUpdates:) menu:m].state =
+        [NSUserDefaults.standardUserDefaults boolForKey:@"DailyUpdateChecks"];
     [m addItem:NSMenuItem.separatorItem];
     [self add:@"Quit Private Clipboard" action:@selector(quit:) menu:m];
     showMenu = YES;

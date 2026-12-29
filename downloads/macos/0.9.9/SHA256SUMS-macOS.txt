@@ -1,0 +1,2 @@
+c4875d47dbbf0aad4dbe50248b22ef716fa6fea1616a997ab6a0038b22c682c0  PrivateClipboard-0.9.9-macOS-source.zip
+ddd2f0de8761118db2b2bd1a743446efef41653859087e01b6b1b1f15f4d5230  PrivateClipboard-0.9.9-macOS-universal.dmg

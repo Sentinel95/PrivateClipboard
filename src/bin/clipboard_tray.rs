@@ -1,8 +1,8 @@
-// Private Clipboard 0.9.5 | Windows 11 x64 | Rust 2024
+// Private Clipboard 0.9.9 | Windows 11 x64 | Rust 2024
 // The EXE and adaptive tray share the same clipboard artwork.
 // This program stays visible in the tray and keeps an encrypted local history.
 // Win+V uses RegisterHotKey where possible, otherwise a shortcut filter while enabled.
-// No typed text is logged. No network calls. Sign-in launch is opt-in.
+// No typed text is logged. GitHub release checks are opt-in. Sign-in launch is opt-in.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -11,6 +11,10 @@ use std::{fs, io, path::Path};
 
 #[path = "clipboard_tray/icon.rs"]
 mod icon;
+#[path = "clipboard_tray/tray.rs"]
+mod tray;
+#[path = "clipboard_tray/updates.rs"]
+mod updates;
 
 const ROWS: usize = 4;
 const WIDTH: i32 = 402;
@@ -38,9 +42,10 @@ fn tray_tooltip() -> [u16; 128] {
     tip
 }
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const SETTINGS: usize = 5;
+const SETTINGS: usize = 7;
 const CLEAR_BUTTON: (i32, i32, i32, i32) = (262, 48, 120, 26);
-const OPTION_STEP: i32 = 62;
+const OPTION_TOP: i32 = 76;
+const OPTION_STEP: i32 = 60;
 const V_KEY: u32 = 0x56;
 
 fn scale(n: i32, dpi: i32) -> i32 {
@@ -67,6 +72,7 @@ fn write_json(
 // Persist opt-outs between launches, independent of the older history file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Preferences {
+    updates: updates::Schedule,
     paused: bool,
     win_v: bool,
 }
@@ -78,6 +84,7 @@ impl Preferences {
                 return Ok(Self {
                     paused: false,
                     win_v: true,
+                    updates: Default::default(),
                 });
             }
             Err(e) => return Err(e.to_string()),
@@ -85,12 +92,13 @@ impl Preferences {
         let error = "Unable to read preferences.json. Fix or rename that file before launching.";
         let v: serde_json::Value = serde_json::from_slice(&data).map_err(|_| error)?;
         Ok(Self {
+            updates: updates::Schedule::from_json(&v["updates"]),
             paused: v["paused"].as_bool().ok_or(error)?,
             win_v: v["win_v"].as_bool().ok_or(error)?,
         })
     }
     fn save(&self, dir: &Path) -> io::Result<()> {
-        let json = serde_json::json!({"paused":self.paused,"win_v":self.win_v});
+        let json = serde_json::json!({"paused":self.paused,"win_v":self.win_v,"updates":self.updates.json()});
         write_json(&dir.join("preferences.json"), |out| {
             serde_json::to_writer_pretty(out, &json)
         })
@@ -156,11 +164,11 @@ fn row_at(x: i32, y: i32) -> Option<usize> {
     (row < ROWS && (y - FIRST) % STEP < CARD).then_some(row)
 }
 fn option_at(x: i32, y: i32) -> Option<usize> {
-    if !(14..WIDTH - 14).contains(&x) || y < FIRST {
+    if !(14..WIDTH - 14).contains(&x) || y < OPTION_TOP {
         return None;
     }
-    let row = ((y - FIRST) / OPTION_STEP) as usize;
-    (row < SETTINGS && (y - FIRST) % OPTION_STEP < 56).then_some(row)
+    let row = ((y - OPTION_TOP) / OPTION_STEP) as usize;
+    (row < SETTINGS && (y - OPTION_TOP) % OPTION_STEP < 56).then_some(row)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -927,6 +935,7 @@ fn launch_preferences(dir: &Path) -> (Preferences, bool) {
         Err(_) => (
             Preferences {
                 paused: true,
+                updates: Default::default(),
                 win_v: fs::read(dir.join("preferences.json"))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -1217,8 +1226,16 @@ mod win {
         fn GetLastError() -> u32;
         fn CloseHandle(h: H) -> i32;
     }
+    #[repr(C)]
+    struct TrayId {
+        size: u32,
+        hwnd: H,
+        id: u32,
+        guid: [u32; 4],
+    }
     #[link(name = "shell32")]
     unsafe extern "system" {
+        fn Shell_NotifyIconGetRect(id: *const TrayId, rect: *mut Rect) -> i32;
         fn Shell_NotifyIconW(op: u32, data: *const Tray) -> i32;
     }
     #[link(name = "user32")]
@@ -1240,6 +1257,9 @@ mod win {
             inst: H,
             param: H,
         ) -> H;
+        fn GetClassNameW(h: H, name: *mut u16, count: i32) -> i32;
+        fn WindowFromPoint(pt: Point) -> H;
+        fn GetAncestor(h: H, flag: u32) -> H;
         fn FindWindowW(cls: *const u16, name: *const u16) -> H;
         fn DefWindowProcW(h: H, m: u32, w: usize, l: isize) -> isize;
         fn GetMessageW(m: *mut Msg, h: H, lo: u32, hi: u32) -> i32;
@@ -1347,7 +1367,7 @@ mod win {
     const BLUR: u32 = 0x8003;
     const TOGGLE: u32 = 0x8004;
     const REFRESH: u32 = 0x8005;
-    const VERSION_PROPERTY: &str = "PrivateClipboard.Resume15";
+    const VERSION_PROPERTY: &str = "PrivateClipboard.Resume19";
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
@@ -2055,7 +2075,10 @@ mod win {
         Ok(sequence)
     }
     include!("clipboard_tray/field.rs");
+    include!("clipboard_tray/update_ui.rs");
     struct App {
+        updates: UpdateUi,
+        tray_gesture: tray::Gesture,
         search: Search,
         field: Field,
         thumbs: RefCell<std::collections::HashMap<i64, RgbaImage>>,
@@ -2147,6 +2170,11 @@ mod win {
                 taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
                 shortcut: None,
                 backup: false,
+                tray_gesture: Default::default(),
+                updates: UpdateUi {
+                    schedule: pref.updates,
+                    ..Default::default()
+                },
                 paused: pref.paused,
                 win_v_wanted: pref.win_v,
                 skip,
@@ -2170,6 +2198,7 @@ mod win {
             let pref = Preferences {
                 paused: self.paused,
                 win_v: self.win_v_wanted,
+                updates: self.updates.schedule,
             };
             if pref.save(&self.settings_dir).is_err() {
                 self.problem = "Setting changed for this session only.".into();
@@ -2574,13 +2603,19 @@ mod win {
             }
             self.label(366, 6, 30, 40, "×", 23, 400, p.ink);
             let hint = if a.settings {
-                if p.high {
-                    "Windows contrast theme".into()
+                let mode = if p.high {
+                    "High contrast"
                 } else if p.dark {
-                    "Windows dark mode".into()
+                    "Dark mode"
                 } else {
-                    "Windows light mode".into()
-                }
+                    "Light mode"
+                };
+                let status = if a.updates.status.is_empty() {
+                    mode
+                } else {
+                    a.updates.status
+                };
+                format!("Version {}   ·   {status}", updates::INSTALLED)
             } else {
                 let info = if a.paused {
                     "Paused"
@@ -2597,7 +2632,16 @@ mod win {
                     format!("{info}   ·   {}", a.items.len())
                 }
             };
-            self.label(21, 48, 232, 26, &hint, 14, 400, p.muted);
+            self.label(
+                21,
+                48,
+                if a.settings { 365 } else { 232 },
+                26,
+                &hint,
+                14,
+                400,
+                p.muted,
+            );
             if !a.settings {
                 let (x, y, w, h) = CLEAR_BUTTON;
                 let enabled = !a.items.is_empty();
@@ -2614,6 +2658,7 @@ mod win {
                 self.label(x + 16, y, w - 18, h, "Clear history", 14, 600, ink);
             }
             if a.settings {
+                let check_label = a.updates.label();
                 let list: [(&str, &str); SETTINGS] = [
                     (
                         if a.paused {
@@ -2635,10 +2680,28 @@ mod win {
                     ),
                     ("Start at sign-in", a.startup.label()),
                     ("Windows clipboard settings", "Open"),
+                    (
+                        &check_label,
+                        if a.updates.job.is_some() {
+                            ""
+                        } else if a.updates.available.is_some() {
+                            "View"
+                        } else {
+                            "GitHub"
+                        },
+                    ),
+                    (
+                        "Daily update notifications",
+                        if a.updates.schedule.daily {
+                            "On"
+                        } else {
+                            "Off"
+                        },
+                    ),
                     ("Quit Private Clipboard", ""),
                 ];
                 for (i, (name, value)) in list.iter().enumerate() {
-                    let y = FIRST + i as i32 * OPTION_STEP;
+                    let y = OPTION_TOP + i as i32 * OPTION_STEP;
                     let (fg, mark) = self.card(y, 56, i == a.option, p);
                     self.label(31, y, 276, 56, name, 15, 500, fg);
                     self.label(326, y, 57, 56, value, 14, 600, mark);
@@ -3047,6 +3110,8 @@ mod win {
         SetWindowPos(h, -1, x, y, w, ht, 0x0010);
     }
     unsafe fn show(h: H, settings: bool) {
+        KillTimer(h, BLUR_TRAY);
+        with_app(|a| a.tray_gesture.leave_shell());
         KillTimer(h, 6);
         let fg = GetForegroundWindow();
         with_app(|a| a.drain());
@@ -3077,6 +3142,8 @@ mod win {
         redraw(h);
     }
     unsafe fn hide(h: H, back: bool) {
+        KillTimer(h, BLUR_TRAY);
+        with_app(|a| a.tray_gesture.leave_shell());
         KillTimer(h, 6);
         let target = with_app(|a| {
             a.clear_search();
@@ -3157,6 +3224,16 @@ mod win {
                 }
             }
             4 => {
+                if let Some(v) =
+                    with_app(|a| a.updates.available.filter(|_| a.updates.job.is_none())).flatten()
+                {
+                    view_update(h, v);
+                } else {
+                    check_updates(h, true);
+                }
+            }
+            5 => toggle_daily(h),
+            6 => {
                 DestroyWindow(h);
                 return;
             }
@@ -3298,6 +3375,165 @@ mod win {
             }
         });
         redraw(h);
+    }
+    unsafe fn window_class(h: H) -> String {
+        let mut buf = [0u16; 96];
+        let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    // The overflow flyout can take focus long before an icon callback.
+    // Track this only while the shell is actually handling the interaction.
+    unsafe fn in_tray(h: H) -> bool {
+        let fg = GetForegroundWindow();
+        let class = window_class(fg);
+        match class.as_str() {
+            "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" => return true,
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {
+                for name in [
+                    "TopLevelWindowForOverflowXamlIsland",
+                    "NotifyIconOverflowWindow",
+                ] {
+                    let flyout = FindWindowW(wide(name).as_ptr(), null());
+                    if flyout != 0 && IsWindowVisible(flyout) != 0 {
+                        return true;
+                    }
+                }
+            }
+            _ if fg != 0 => return false,
+            _ => {}
+        }
+        let mut pt = Point::default();
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let id = TrayId {
+            size: size_of::<TrayId>() as u32,
+            hwnd: h,
+            id: 1,
+            guid: [0; 4],
+        };
+        let mut rect = Rect::default();
+        if Shell_NotifyIconGetRect(&id, &mut rect) == 0 && rect.r > rect.l && rect.b > rect.t {
+            return (rect.l..rect.r).contains(&pt.x) && (rect.t..rect.b).contains(&pt.y);
+        }
+        // Some shells don't expose icon bounds. Only fall back to the
+        // foreground taskbar while the pointer is over it.
+        fg != 0 && GetAncestor(WindowFromPoint(pt), 2) == fg
+    }
+
+    unsafe fn dismiss_if_inactive(h: H, first: bool) {
+        if GetForegroundWindow() == h
+            || IsWindowVisible(h) == 0
+            || with_app(|a| a.modal) != Some(false)
+        {
+            return;
+        }
+        if first && SetTimer(h, BLUR_TRAY, 150, 0) != 0 {
+            return;
+        }
+        let shell = in_tray(h);
+        hide(h, false);
+        if shell && SetTimer(h, BLUR_TRAY, 150, 0) != 0 {
+            with_app(|a| a.tray_gesture.shell_dismissed());
+        }
+    }
+
+    // Win32 can dispatch shell callbacks inside paint, clipboard reads or
+    // ShowWindow. Never discard a press because App is already borrowed.
+    const TRAY_WAKE: u32 = 0x8008;
+    // Paired with installer/close-app.c. A regular WM_CLOSE still hides the panel.
+    const SETUP_QUIT: u32 = 0x8009;
+    const SETUP_PROPERTY: &str = "PrivateClipboard.SetupQuit";
+    thread_local! {
+        static TRAY_INPUT:RefCell<std::collections::VecDeque<isize>>=const{RefCell::new(std::collections::VecDeque::new())};
+        static HANDLING_TRAY:Cell<bool>=const{Cell::new(false)};
+    }
+    unsafe fn receive_tray(h: H, l: isize) {
+        if !matches!(
+            l,
+            0x0201 | 0x0203 | tray::BUTTON_UP | tray::KEY_SELECT | 0x0405 | 0x0205 | 0x007b
+        ) {
+            return;
+        }
+        if with_app(|a| a.modal) == Some(true) {
+            return;
+        }
+        let first = TRAY_INPUT.with_borrow_mut(|q| {
+            q.push_back(l);
+            q.len() == 1
+        });
+        if HANDLING_TRAY.get() {
+            return;
+        }
+        if with_app(|_| ()).is_some() {
+            drain_tray(h);
+        } else if first {
+            // Wake GetMessage even when this was a synchronous shell call.
+            PostMessageW(h, TRAY_WAKE, 0, 0);
+        }
+    }
+    unsafe fn drain_tray(h: H) {
+        if TRAY_INPUT.with_borrow(|q| q.is_empty()) || HANDLING_TRAY.replace(true) {
+            return;
+        }
+        while let Some(event) = TRAY_INPUT.with_borrow_mut(|q| q.pop_front()) {
+            handle_tray(h, event);
+        }
+        HANDLING_TRAY.set(false);
+    }
+    unsafe fn handle_tray(h: H, l: isize) {
+        match l {
+            0x0201 | 0x0203 => {
+                let visible = IsWindowVisible(h) != 0;
+                with_app(|a| a.tray_gesture.down(visible && !a.modal));
+            }
+            tray::BUTTON_UP | tray::KEY_SELECT => tray_toggle(h, l),
+            0x0405 => {
+                if let Some(v) = with_app(|a| {
+                    a.updates
+                        .available
+                        .filter(|_| a.updates.schedule.daily && !a.modal)
+                })
+                .flatten()
+                {
+                    view_update(h, v);
+                }
+            }
+            0x0205 | 0x007b => show(h, true),
+            _ => {}
+        }
+    }
+    #[test]
+    fn reentrant_tray_callbacks_survive_busy_app_in_order() {
+        STATE.with_borrow_mut(|_| unsafe {
+            receive_tray(0, 0x0201);
+            receive_tray(0, tray::BUTTON_UP);
+            receive_tray(0, tray::SELECT);
+            receive_tray(0, 0x0203);
+            receive_tray(0, tray::BUTTON_UP);
+        });
+        TRAY_INPUT.with_borrow_mut(|q| {
+            assert_eq!(
+                q.drain(..).collect::<Vec<_>>(),
+                [0x201, 0x202, 0x203, 0x202]
+            )
+        });
+    }
+    unsafe fn tray_toggle(h: H, message: isize) {
+        let visible = IsWindowVisible(h) != 0;
+        let action = with_app(|a| {
+            if a.modal {
+                tray::Action::Ignore
+            } else {
+                a.tray_gesture.activate(visible, message)
+            }
+        });
+        match action {
+            Some(tray::Action::Hide) => hide(h, false),
+            Some(tray::Action::Open) => open_list(h),
+            _ => {}
+        }
     }
     unsafe fn toggle(h: H) {
         if with_app(|a| a.modal) != Some(false) {
@@ -3455,9 +3691,10 @@ mod win {
                 if with_app(|a| a.watching_sessions) == Some(true) {
                     WTSUnRegisterSessionNotification(h);
                 }
-                for id in 1..=REBIND {
+                for id in 1..=BLUR_TRAY {
                     KillTimer(h, id);
                 }
+                RemovePropW(h, wide(SETUP_PROPERTY).as_ptr());
                 RemovePropW(h, wide(VERSION_PROPERTY).as_ptr());
                 RemoveClipboardFormatListener(h);
                 if let Some(key) = with_app(|a| a.shortcut.take()).flatten() {
@@ -3468,6 +3705,11 @@ mod win {
                 }
                 notify(h, 2);
                 PostQuitMessage(0);
+            }
+            SETUP_QUIT if w == 0 && l == 0 => {
+                if with_app(|a| !a.modal) == Some(true) {
+                    DestroyWindow(h);
+                }
             }
             0x0010 => hide(h, false),
             0x0007 => {
@@ -3500,14 +3742,7 @@ mod win {
             0x0006 if w & 0xffff == 0 => {
                 PostMessageW(h, BLUR, 0, 0);
             }
-            BLUR => {
-                if GetForegroundWindow() != h
-                    && IsWindowVisible(h) != 0
-                    && with_app(|a| a.modal) == Some(false)
-                {
-                    hide(h, false);
-                }
-            }
+            BLUR => dismiss_if_inactive(h, true),
             0x0015 | 0x001a | 0x031a | 0x0320 => {
                 // WM_SYSCOLORCHANGE, WM_SETTINGCHANGE, WM_THEMECHANGED, DWM color.
                 // Read after Windows has finished applying all related preferences.
@@ -3585,11 +3820,8 @@ mod win {
                 redraw(h);
             }
             0x007b => set_screen(h, true),
-            TRAY_MSG if w == 1 => match l {
-                0x0202 | 0x0400 | 0x0401 => open_list(h),
-                0x0205 | 0x007b => show(h, true),
-                _ => {}
-            },
+            TRAY_MSG if w == 1 => receive_tray(h, l),
+            TRAY_WAKE => {} // Drained by the outer message loop.
             REOPEN => show(h, false),
             TOGGLE => {
                 if with_app(|a| a.shortcut.is_some()) == Some(true) {
@@ -3639,6 +3871,17 @@ mod win {
                     redraw(h);
                 }
             }
+            0x0113 if w == DAILY => check_updates(h, false),
+            0x0113 if w == POLL_CHECK => finish_check(h),
+            0x0113 if w == BLUR_TRAY => {
+                if IsWindowVisible(h) != 0 {
+                    KillTimer(h, BLUR_TRAY);
+                    dismiss_if_inactive(h, false);
+                } else if with_app(|a| a.tray_gesture.waiting()) != Some(true) || !in_tray(h) {
+                    KillTimer(h, BLUR_TRAY);
+                    with_app(|a| a.tray_gesture.leave_shell());
+                }
+            }
             0x0113 if w == REBIND || w == RETRY_KEYS => {
                 KillTimer(h, w);
                 restore_bindings(h, w == REBIND);
@@ -3685,7 +3928,7 @@ mod win {
         let _gate = MutexGuard(gate);
         if exists {
             let other = FindWindowW(class_name.as_ptr(), null());
-            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 15 {
+            if other != 0 && GetPropW(other, wide(VERSION_PROPERTY).as_ptr()) == 19 {
                 PostMessageW(other, REOPEN, 0, 0);
             } else {
                 return Err("Another version is running. Right-click its tray icon, choose Quit Private Clipboard, then start this version again.".into());
@@ -3751,7 +3994,8 @@ mod win {
             return Err("Could not create the tray icon.".into());
         }
         app.icon = icon;
-        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 15);
+        SetPropW(h, wide(VERSION_PROPERTY).as_ptr(), 19);
+        SetPropW(h, wide(SETUP_PROPERTY).as_ptr(), 1);
         frame(h, app.colors);
         if AddClipboardFormatListener(h) == 0 {
             return Err("Could not listen for clipboard changes.".into());
@@ -3762,6 +4006,7 @@ mod win {
         STATE.with(|state| *state.borrow_mut() = Some(app));
         restore_bindings(h, false);
         let tray = notify(h, 0);
+        schedule_checks(h);
         if !tray {
             SetTimer(h, 2, 2000, 0);
         }
@@ -3784,6 +4029,7 @@ mod win {
                 _ => {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    drain_tray(h);
                 }
             }
         };
@@ -3918,10 +4164,10 @@ mod tests {
         }
     }
     #[test]
-    fn settings_ends_at_fifth_row() {
-        assert_eq!(option_at(50, FIRST + 4 * OPTION_STEP + 26), Some(4));
-        assert_eq!(option_at(50, FIRST + 5 * OPTION_STEP + 26), None);
-        assert_eq!(navigate_index(0x23, 0, SETTINGS), 4);
+    fn settings_ends_at_seventh_row() {
+        assert_eq!(option_at(50, OPTION_TOP + 6 * OPTION_STEP + 26), Some(6));
+        assert_eq!(option_at(50, OPTION_TOP + 7 * OPTION_STEP + 26), None);
+        assert_eq!(navigate_index(0x23, 0, SETTINGS), 6);
     }
     #[test]
     fn custom_mode_keeps_taskbar_separate() {
@@ -3998,7 +4244,7 @@ mod tests {
         for dpi in [96, 120, 144, 168, 192, 216, 240, 288, 384] {
             let mouse = |n| scale(n, dpi) * 96 / dpi;
             for i in 0..SETTINGS {
-                let y = mouse(FIRST + i as i32 * OPTION_STEP + 22);
+                let y = mouse(OPTION_TOP + i as i32 * OPTION_STEP + 22);
                 assert_eq!(
                     target(mouse(100), y, true, 0, 0, 0),
                     Some(Target::Option(i))
@@ -4088,14 +4334,19 @@ mod tests {
             Preferences::load(&dir).unwrap(),
             Preferences {
                 paused: false,
-                win_v: true
+                win_v: true,
+                updates: Default::default()
             }
         );
         let path = dir.join("history.json");
         store(&path, &["first".into()]).unwrap();
         for paused in [false, true] {
             for win_v in [false, true] {
-                let choice = Preferences { paused, win_v };
+                let choice = Preferences {
+                    paused,
+                    win_v,
+                    updates: Default::default(),
+                };
                 choice.save(&dir).unwrap();
                 assert_eq!(Preferences::load(&dir).unwrap(), choice);
                 assert_eq!(load_history(&path).unwrap(), ["first"]);
@@ -5085,6 +5336,26 @@ mod limits_tests {
         for f in [t.path(), other] {
             assert_eq!(fs::read(f).unwrap(), b"invalid");
         }
+    }
+    #[test]
+    fn upgrades_do_not_opt_existing_users_into_network_checks() {
+        let dir = Temp::new();
+        let path = dir.0.join("preferences.json");
+        fs::write(&path, br#"{"paused":true,"win_v":false}"#).unwrap();
+        let (mut prefs, ok) = launch_preferences(&dir.0);
+        assert!(ok && prefs.paused && !prefs.win_v && !prefs.updates.daily);
+        prefs.updates = updates::Schedule {
+            daily: true,
+            last: 1780000000,
+            notified: updates::Version::parse("1.0.0"),
+        };
+        prefs.save(&dir.0).unwrap();
+        assert_eq!(launch_preferences(&dir.0), (prefs, true));
+        prefs.updates.daily = false;
+        prefs.save(&dir.0).unwrap();
+        assert!(!launch_preferences(&dir.0).0.updates.due(1800000000));
+        fs::write(&path, br#"{"win_v":false,"updates":{"daily":true}}"#).unwrap();
+        assert!(!launch_preferences(&dir.0).0.updates.daily);
     }
     #[test]
     fn preferences_are_not_replaced_at_launch_and_win_v_opt_out_survives() {

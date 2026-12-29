@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "private_clipboard_mac"
-version = "0.9.5"
+version = "0.9.9"
 dependencies = [
  "aes-gcm",
  "getrandom",

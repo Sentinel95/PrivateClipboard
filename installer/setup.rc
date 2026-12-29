@@ -1,0 +1,15 @@
+#include <windows.h>
+101 ICON "app.ico"
+102 RCDATA "package.msi"
+103 DIALOGEX 0,0,290,150
+STYLE DS_SETFONT | DS_MODALFRAME | WS_CAPTION | WS_SYSMENU | DS_CENTER
+CAPTION "Private Clipboard Setup"
+FONT 9, "Segoe UI"
+BEGIN
+ ICON 101, -1, 12, 12, 20,20
+ LTEXT "Install Private Clipboard 0.9.9 for this Windows account?",-1,46,12,230,24
+ LTEXT "Click Install to close the running copy and update the app. Your saved history and settings will stay on this PC.",-1,46,42,230,40
+ AUTOCHECKBOX "Also create a desktop shortcut", 104,46,88,230,15
+ DEFPUSHBUTTON "Install",IDOK,158,118,56,18
+ PUSHBUTTON "Cancel",IDCANCEL,220,118,56,18
+END

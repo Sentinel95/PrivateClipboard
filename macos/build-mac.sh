@@ -13,6 +13,8 @@ cp PrivateClipboard.icns "$bundle/Contents/Resources/PrivateClipboardMono.icns"
 cp Notices.txt "$bundle/Contents/Resources/"
 cp -R Rust "$bundle/Contents/Resources/"
 cargo test --locked --release --lib
+xcrun clang -Wall -Werror -fobjc-arc tests/updates.m -framework Foundation -o "$work/updates"
+"$work/updates"
 cargo build --release --locked --target-dir "$work/host"
 xcrun clang -O2 tests/bridge.c "$work/host/release/libprivate_clipboard_mac.a" -lsqlite3 -framework Security -o "$work/bridge"
 "$work/bridge"
